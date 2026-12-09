@@ -53,3 +53,14 @@ Branch `chat-shell` off `Agents`, PR #4 (base `Agents`), commit `9f4a677`, CI gr
 - Composer: floating rounded card (input above; agent picker, model label, circular arrow send below). Assistant answers are full-width prose again — the framed Perplexity-style card and uppercase model header are gone; sources chips stay.
 - Rail toggle is icon-only; `aria-label` keeps the "Show sessions" / "Hide sessions" names the tests assert.
 - Verified: `tsc` clean, 669/669 tests, CI `48324526700` green, rendered pass in a real browser at the sizes above.
+
+## Composer toolbar (2026-12-09)
+
+Same branch, commit `bf06817`, PR #4. Both CI runs green on that SHA; `tsc` clean, 675/675 tests, build clean.
+
+- Left `+` menu: **Attach file** reads a text file (≤20k chars, FileReader fallback for engines without `File.text`) and folds it into the message as a fenced block — the chat API still has no attachments. **Skills**, **Plugins** and **Camera** render disabled with the reason in the `title`; they need backends (tool registry, plugin host, image transport) that do not exist.
+- Right side: reasoning bar, model picker, dictation, send. The model picker follows the Hermes pattern — search, provider groups, stars in `localStorage`, Refresh models, Add custom model — and PATCHes `agent.model`, because that is where Agent OS keeps the model. Reasoning writes `agent.reasoning` (`low|medium|high`, optional: absent means the provider default) and the openai-compatible driver sends it as `reasoning_effort`; Hermes drivers ignore it, so the control is disabled there with a reason.
+- Dictation uses the Web Speech API (`SpeechRecognition`/`webkitSpeechRecognition`) and appends into the draft; without a constructor the button is disabled and says so. **Not exercised end to end** — a real microphone plus permission grant is required, which the container cannot provide.
+- Phone: below 600px the reasoning pill drops out so five controls fit without truncating the model name.
+
+Residual: reasoning cannot be reset to "provider default" from the UI once set (PATCH keeps the last value); a "Default" row needs explicit `null` handling in `validate`. Custom model ids are stored verbatim and fail at the provider if malformed — the driver surfaces that as `driver request failed`.
