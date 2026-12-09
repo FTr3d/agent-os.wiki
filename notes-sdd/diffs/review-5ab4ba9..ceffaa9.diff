@@ -1,0 +1,624 @@
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 78a936f..1629c95 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -30,6 +30,7 @@ import {
+ } from "../navigation";
+ import { FileHistory } from "./FileHistory";
+ import NoteEditor from "./notes/NoteEditor";
++import PageIdentity from "./notes/PageIdentity";
+ import { NotePreview, resolveObsidianNotePath } from "./NotePreview";
+ import { ConfirmDialog } from "./ui/confirm-dialog";
+ import "./x-workspace.css";
+@@ -2757,6 +2758,18 @@ export function XWorkspace({
+           </>
+         ) : view === "files" && note ? (
+           <>
++            {!historyOpen && (
++              <PageIdentity
++                value={draft}
++                onChange={(next) => {
++                  setDraft(next);
++                  setMessage("");
++                }}
++                resolveCover={(source) =>
++                  resolveAssetUrl(source, { currentPath: note.path })
++                }
++              />
++            )}
+             <div className="editor-heading">
+               <div className="editor-title">
+                 <button
+diff --git a/src/components/notes/PageIdentity.tsx b/src/components/notes/PageIdentity.tsx
+new file mode 100644
+index 0000000..b4f3bbc
+--- /dev/null
++++ b/src/components/notes/PageIdentity.tsx
+@@ -0,0 +1,263 @@
++import { useState } from "react";
++import { parseIdentity, updateIdentity } from "./pageIdentity";
++
++/**
++ * Notion-style page identity above the note title: a cover strip and a page
++ * icon, both read from and written to the note's frontmatter through the same
++ * value/onChange contract as the editor, so drafts and the dirty guard stay
++ * coherent.
++ */
++
++/** Small curated set; enough to pick a page icon without a picker dependency. */
++const ICON_CHOICES = [
++  "📚",
++  "📝",
++  "💡",
++  "🚀",
++  "⭐",
++  "🔥",
++  "🎯",
++  "🧠",
++  "🌱",
++  "🔧",
++  "🎨",
++  "🗺️",
++  "🧩",
++  "📌",
++  "💬",
++  "✅",
++  "🧭",
++  "📈",
++  "🧪",
++  "⚡",
++  "🔍",
++  "❤️",
++];
++
++const CSS = `
++.page-identity { display: flex; flex-direction: column; gap: 8px; }
++.page-identity-cover {
++  height: 96px; border-radius: 8px; overflow: hidden;
++  background: var(--surface); border: 1px solid var(--border);
++  display: flex; align-items: center;
++}
++.page-identity-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
++.page-identity-cover-empty {
++  color: var(--muted); font-size: 12px; padding: 0 12px;
++  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
++}
++.page-identity-row { display: flex; align-items: center; gap: 8px; position: relative; }
++.page-identity-icon {
++  font-size: 32px; line-height: 1; padding: 4px 8px; border-radius: 8px;
++  background: transparent; border: 1px solid transparent; cursor: pointer;
++  color: var(--text);
++}
++.page-identity-icon:hover, .page-identity-icon[aria-expanded="true"] {
++  background: var(--hover); border-color: var(--border);
++}
++.page-identity-add {
++  background: transparent; border: 1px dashed var(--border); color: var(--muted);
++  border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer;
++}
++.page-identity-add:hover { background: var(--hover); color: var(--text); }
++.page-identity-picker {
++  position: absolute; top: 100%; left: 0; z-index: 20;
++  background: var(--raised); border: 1px solid var(--border); border-radius: 10px;
++  padding: 8px; display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px;
++  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); max-width: 280px;
++}
++.page-identity-picker button {
++  font-size: 18px; line-height: 1; padding: 6px; border-radius: 6px;
++  background: transparent; border: 1px solid transparent; cursor: pointer;
++}
++.page-identity-picker button:hover { background: var(--hover); border-color: var(--border); }
++.page-identity-picker .page-identity-remove {
++  grid-column: 1 / -1; font-size: 12px; color: var(--muted);
++  border-top: 1px solid var(--border); border-radius: 0; margin-top: 4px;
++  padding-top: 8px;
++}
++.page-identity-remove:hover { color: var(--red); }
++.page-identity-cover-actions { display: flex; gap: 8px; align-items: center; }
++.page-identity-cover-form {
++  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
++}
++.page-identity-cover-form input {
++  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
++  color: var(--text); padding: 4px 8px; font-size: 12px; min-width: 240px;
++}
++.page-identity-cover-form input:focus { outline: 1px solid var(--accent); }
++`;
++
++function isUrl(source: string): boolean {
++  return /^[a-z][a-z0-9+.-]*:/i.test(source);
++}
++
++export default function PageIdentity({
++  value,
++  onChange,
++  resolveCover,
++  disabled = false,
++}: {
++  /** Full note content (draft included); identity is read from its frontmatter. */
++  value: string;
++  /** Same value/onChange contract as the note editor. */
++  onChange: (next: string) => void;
++  /** Turn a vault-relative cover path into a display URL, or null if unknown. */
++  resolveCover?: (source: string) => string | null;
++  disabled?: boolean;
++}) {
++  const identity = parseIdentity(value);
++  const [pickerOpen, setPickerOpen] = useState(false);
++  const [coverFormOpen, setCoverFormOpen] = useState(false);
++  const [coverDraft, setCoverDraft] = useState("");
++
++  const cover = identity.cover;
++  const coverSrc = cover
++    ? isUrl(cover)
++      ? cover
++      : (resolveCover?.(cover) ?? null)
++    : null;
++
++  function setIcon(next: string | null) {
++    setPickerOpen(false);
++    onChange(updateIdentity(value, { icon: next }));
++  }
++
++  function setCover(next: string | null) {
++    setCoverFormOpen(false);
++    setCoverDraft("");
++    onChange(updateIdentity(value, { cover: next }));
++  }
++
++  return (
++    <div className="page-identity">
++      <style>{CSS}</style>
++      {cover !== undefined && (
++        <div className="page-identity-cover">
++          {coverSrc ? (
++            <img src={coverSrc} alt="Cover" />
++          ) : (
++            <span className="page-identity-cover-empty">
++              Cover unavailable: {cover}
++            </span>
++          )}
++        </div>
++      )}
++      <div className="page-identity-row">
++        {identity.icon !== undefined ? (
++          <button
++            type="button"
++            className="page-identity-icon"
++            aria-label="Page icon"
++            aria-expanded={pickerOpen}
++            disabled={disabled}
++            onClick={() => setPickerOpen((open) => !open)}
++          >
++            {identity.icon}
++          </button>
++        ) : (
++          <button
++            type="button"
++            className="page-identity-add"
++            aria-label="Add icon"
++            aria-expanded={pickerOpen}
++            disabled={disabled}
++            onClick={() => setPickerOpen((open) => !open)}
++          >
++            Add icon
++          </button>
++        )}
++        {pickerOpen && (
++          <div
++            className="page-identity-picker"
++            role="group"
++            aria-label="Choose a page icon"
++          >
++            {ICON_CHOICES.map((emoji) => (
++              <button
++                key={emoji}
++                type="button"
++                aria-label={emoji}
++                onClick={() => setIcon(emoji)}
++              >
++                {emoji}
++              </button>
++            ))}
++            {identity.icon !== undefined && (
++              <button
++                type="button"
++                className="page-identity-remove"
++                onClick={() => setIcon(null)}
++              >
++                Remove icon
++              </button>
++            )}
++          </div>
++        )}
++        {cover === undefined && !coverFormOpen && (
++          <button
++            type="button"
++            className="page-identity-add"
++            disabled={disabled}
++            onClick={() => setCoverFormOpen(true)}
++          >
++            Add cover
++          </button>
++        )}
++        {cover !== undefined && !coverFormOpen && (
++          <div className="page-identity-cover-actions">
++            <button
++              type="button"
++              className="page-identity-add"
++              disabled={disabled}
++              onClick={() => {
++                setCoverDraft(cover);
++                setCoverFormOpen(true);
++              }}
++            >
++              Change cover
++            </button>
++            <button
++              type="button"
++              className="page-identity-add"
++              disabled={disabled}
++              onClick={() => setCover(null)}
++            >
++              Remove cover
++            </button>
++          </div>
++        )}
++        {coverFormOpen && (
++          <form
++            className="page-identity-cover-form"
++            onSubmit={(event) => {
++              event.preventDefault();
++              setCover(coverDraft.trim());
++            }}
++          >
++            <label htmlFor="page-identity-cover-input">
++              Cover path or URL
++            </label>
++            <input
++              id="page-identity-cover-input"
++              value={coverDraft}
++              autoFocus
++              placeholder="covers/lib.png or https://…"
++              onChange={(event) => setCoverDraft(event.target.value)}
++            />
++            <button type="submit" className="page-identity-add">
++              Save cover
++            </button>
++            <button
++              type="button"
++              className="page-identity-add"
++              onClick={() => setCoverFormOpen(false)}
++            >
++              Cancel
++            </button>
++          </form>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/src/components/notes/pageIdentity.ts b/src/components/notes/pageIdentity.ts
+new file mode 100644
+index 0000000..62553b4
+--- /dev/null
++++ b/src/components/notes/pageIdentity.ts
+@@ -0,0 +1,193 @@
++/**
++ * Pure frontmatter identity reader/writer for the page icon and cover.
++ *
++ * Only two flat keys are touched (`icon:`, `cover:`) inside the leading
++ * frontmatter block; no YAML dependency. Every write is byte-exact outside
++ * the one line or insertion point it changes, and the document's newline
++ * convention (LF vs CRLF) is preserved.
++ */
++
++export type NoteIdentity = {
++  icon?: string;
++  cover?: string;
++  /** Index where the body starts (after the closing `---` line), or 0. */
++  bodyStart: number;
++};
++
++/**
++ * `undefined` leaves a key alone, a string sets it, and `null` (or an empty
++ * string) removes the key line from the frontmatter block.
++ */
++export type IdentityPatch = {
++  icon?: string | null;
++  cover?: string | null;
++};
++
++const OPEN = "---";
++
++/** BOM is kept first but never counted as frontmatter content. */
++function bomLength(content: string): number {
++  return content.startsWith("\uFEFF") ? 1 : 0;
++}
++
++/** Index of the current line's terminator (or end of content). */
++function lineEnd(content: string, pos: number): number {
++  const nl = content.indexOf("\n", pos);
++  if (nl === -1) return content.length;
++  return content[nl - 1] === "\r" ? nl - 1 : nl;
++}
++
++/** Index just past the newline at `at` (which may already be content end). */
++function skipNewline(content: string, at: number): number {
++  if (content[at] === "\r" && content[at + 1] === "\n") return at + 2;
++  if (content[at] === "\n" || content[at] === "\r") return at + 1;
++  return at;
++}
++
++/**
++ * End of the leading frontmatter block: just past the closing `---` line's
++ * newline. Null when the document has no well-formed frontmatter block.
++ */
++function frontmatterEnd(content: string): number | null {
++  const start = bomLength(content);
++  if (!content.startsWith(OPEN, start)) return null;
++  const afterOpen = start + OPEN.length;
++  const tail = content[afterOpen];
++  if (tail !== undefined && tail !== "\n" && tail !== "\r") return null;
++  let pos = skipNewline(content, afterOpen);
++  while (pos < content.length) {
++    const end = lineEnd(content, pos);
++    const next = skipNewline(content, end);
++    if (content.slice(pos, end) === OPEN) return next;
++    if (next === pos) return null;
++    pos = next;
++  }
++  return null;
++}
++
++/** Start index of the closing `---` line inside a known block. */
++function closingLineStart(content: string, end: number): number {
++  const start = bomLength(content);
++  let pos = skipNewline(content, lineEnd(content, start));
++  while (pos < end) {
++    const stop = lineEnd(content, pos);
++    if (content.slice(pos, stop) === OPEN) return pos;
++    const next = skipNewline(content, stop);
++    if (next === pos) return pos;
++    pos = next;
++  }
++  return pos;
++}
++
++/** Value of one flat key inside the frontmatter range, quotes stripped. */
++function readKey(block: string, key: string): string | undefined {
++  const match = block.match(
++    new RegExp("^[ \\t]*" + key + "[ \\t]*:[ \\t]*(.*)$", "m"),
++  );
++  if (!match) return undefined;
++  let value = match[1].trim();
++  const quoted = /^(['"])(.*)\1$/.exec(value);
++  if (quoted) value = quoted[2];
++  return value === "" ? undefined : value;
++}
++
++export function parseIdentity(content: string): NoteIdentity {
++  const end = frontmatterEnd(content);
++  if (end === null) return { bodyStart: 0 };
++  const block = content.slice(bomLength(content), end);
++  const icon = readKey(block, "icon");
++  const cover = readKey(block, "cover");
++  return {
++    ...(icon !== undefined ? { icon } : {}),
++    ...(cover !== undefined ? { cover } : {}),
++    bodyStart: end,
++  };
++}
++
++/** One-line values only: a newline would corrupt the flat frontmatter. */
++function normalizeValue(
++  value: string | null | undefined,
++): string | null | undefined {
++  if (value === undefined) return undefined;
++  if (value === null) return null;
++  if (/[\r\n]/.test(value)) {
++    throw new Error("Page icon and cover values must fit on one line");
++  }
++  const trimmed = value.trim();
++  return trimmed === "" ? null : trimmed;
++}
++
++/** Quote a value only when a plain scalar would be ambiguous or truncated. */
++function formatValue(value: string): string {
++  if (/^\s|\s$|: | #|^[&*!?|>%@`'"-]/.test(value)) {
++    return JSON.stringify(value);
++  }
++  return value;
++}
++
++function documentNewline(content: string): string {
++  return content.includes("\r\n") ? "\r\n" : "\n";
++}
++
++function writeKeyLine(key: string, value: string): string {
++  return key + ": " + formatValue(value);
++}
++
++/**
++ * Write identity keys into the frontmatter, creating the block when absent.
++ * Everything outside the touched line or insertion point stays byte-identical.
++ */
++export function updateIdentity(content: string, patch: IdentityPatch): string {
++  const entries: [string, string | null | undefined][] = [
++    ["icon", normalizeValue(patch.icon)],
++    ["cover", normalizeValue(patch.cover)],
++  ];
++  let out = content;
++  for (const [key, value] of entries) {
++    if (value === undefined) continue;
++    out = applyKey(out, key, value);
++  }
++  return out;
++}
++
++function applyKey(content: string, key: string, value: string | null): string {
++  const end = frontmatterEnd(content);
++  if (end === null) {
++    if (value === null) return content;
++    // Create the block after any BOM, ahead of the untouched body.
++    const start = bomLength(content);
++    const nl = documentNewline(content);
++    const block = OPEN + nl + writeKeyLine(key, value) + nl + OPEN + nl;
++    return content.slice(0, start) + block + content.slice(start);
++  }
++  const start = bomLength(content);
++  const block = content.slice(start, end);
++  const line = new RegExp("^[ \\t]*" + key + "[ \\t]*:[ \\t]*.*$", "m").exec(
++    block,
++  );
++  if (line) {
++    const lineStart = start + line.index;
++    const stop = lineEnd(content, lineStart);
++    if (value === null) {
++      // Remove the whole line, its newline included.
++      return (
++        content.slice(0, lineStart) + content.slice(skipNewline(content, stop))
++      );
++    }
++    return (
++      content.slice(0, lineStart) +
++      writeKeyLine(key, value) +
++      content.slice(stop)
++    );
++  }
++  if (value === null) return content;
++  // Insert as the last frontmatter line, before the closing `---`.
++  const closing = closingLineStart(content, end);
++  const nl = documentNewline(content);
++  return (
++    content.slice(0, closing) +
++    writeKeyLine(key, value) +
++    nl +
++    content.slice(closing)
++  );
++}
+diff --git a/tests/note-page-identity.test.tsx b/tests/note-page-identity.test.tsx
+new file mode 100644
+index 0000000..d2ca261
+--- /dev/null
++++ b/tests/note-page-identity.test.tsx
+@@ -0,0 +1,119 @@
++// @vitest-environment jsdom
++import React from "react";
++import { afterEach, describe, expect, test, vi } from "vitest";
++import { cleanup, render, screen } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import {
++  parseIdentity,
++  updateIdentity,
++} from "../src/components/notes/pageIdentity";
++import PageIdentity from "../src/components/notes/PageIdentity";
++
++afterEach(cleanup);
++
++describe("parseIdentity", () => {
++  test("finds both keys in a CRLF document", () => {
++    const doc =
++      "---\r\nicon: 📚\r\ncover: covers/lib.png\r\ntitle: t\r\n---\r\nBody\r\n";
++    const identity = parseIdentity(doc);
++    expect(identity.icon).toBe("📚");
++    expect(identity.cover).toBe("covers/lib.png");
++    expect(identity.bodyStart).toBe(doc.indexOf("Body"));
++  });
++
++  test("finds none in a document without frontmatter", () => {
++    const doc = "Just a note.\nicon: 🚫\ncover: nope\n";
++    const identity = parseIdentity(doc);
++    expect(identity.icon).toBeUndefined();
++    expect(identity.cover).toBeUndefined();
++    expect(identity.bodyStart).toBe(0);
++  });
++});
++
++describe("updateIdentity", () => {
++  test("prepends a frontmatter block and leaves the body untouched", () => {
++    const body = "Line one\nLine two\n";
++    expect(updateIdentity(body, { icon: "📚" })).toBe(
++      "---\nicon: 📚\n---\n" + body,
++    );
++  });
++
++  test("edits only the icon line in an existing block, byte-identical elsewhere", () => {
++    const doc =
++      "---\nicon: old\ntitle: Keep me \ncover: c.png\n---\nBody\r\n\r\n---\nnot frontmatter\n";
++    expect(updateIdentity(doc, { icon: "📚" })).toBe(
++      doc.replace("icon: old", "icon: 📚"),
++    );
++  });
++
++  test("creates a CRLF block for a CRLF document", () => {
++    const body = "Body\r\n";
++    expect(updateIdentity(body, { icon: "📚" })).toBe(
++      "---\r\nicon: 📚\r\n---\r\n" + body,
++    );
++  });
++
++  test("appends a missing key inside an existing block without shifting bytes", () => {
++    const doc = "---\nicon: 📚\n---\nBody\n";
++    expect(updateIdentity(doc, { cover: "c.png" })).toBe(
++      "---\nicon: 📚\ncover: c.png\n---\nBody\n",
++    );
++  });
++
++  test("removes a key line when patched to null", () => {
++    const doc = "---\nicon: 📚\ncover: c.png\n---\nBody\n";
++    expect(updateIdentity(doc, { icon: null })).toBe(
++      "---\ncover: c.png\n---\nBody\n",
++    );
++  });
++});
++
++describe("PageIdentity", () => {
++  test("clicking the icon opens the emoji picker and writes through onChange", async () => {
++    const onChange = vi.fn();
++    render(<PageIdentity value={"Body only\n"} onChange={onChange} />);
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /add icon/i }));
++    await user.click(screen.getByRole("button", { name: "📚" }));
++    expect(onChange).toHaveBeenCalledWith("---\nicon: 📚\n---\nBody only\n");
++  });
++
++  test("remove icon deletes the key through onChange", async () => {
++    const onChange = vi.fn();
++    render(
++      <PageIdentity value={"---\nicon: 📚\n---\nBody\n"} onChange={onChange} />,
++    );
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /page icon/i }));
++    await user.click(screen.getByRole("button", { name: /remove icon/i }));
++    expect(onChange).toHaveBeenCalledWith("---\n---\nBody\n");
++  });
++
++  test("cover input writes a vault-relative cover through onChange", async () => {
++    const onChange = vi.fn();
++    render(
++      <PageIdentity value={"---\nicon: 📚\n---\nBody\n"} onChange={onChange} />,
++    );
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /add cover/i }));
++    await user.type(
++      screen.getByLabelText(/cover path or url/i),
++      "covers/lib.png",
++    );
++    await user.click(screen.getByRole("button", { name: /save cover/i }));
++    expect(onChange).toHaveBeenCalledWith(
++      "---\nicon: 📚\ncover: covers/lib.png\n---\nBody\n",
++    );
++  });
++
++  test("renders a cover URL in the cover strip", () => {
++    render(
++      <PageIdentity
++        value={"---\ncover: https://example.com/c.png\n---\nBody\n"}
++        onChange={() => {}}
++      />,
++    );
++    const img = screen.getByRole("img", { name: /cover/i });
++    expect(img.getAttribute("src")).toBe("https://example.com/c.png");
++  });
++});

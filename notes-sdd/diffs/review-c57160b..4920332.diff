@@ -1,0 +1,2107 @@
+diff --git a/src/components/NotePreview.tsx b/src/components/NotePreview.tsx
+index 48e3f53..594c295 100644
+--- a/src/components/NotePreview.tsx
++++ b/src/components/NotePreview.tsx
+@@ -12,6 +12,7 @@ import {
+ import Markdown, { type Components } from "react-markdown";
+ import remarkGfm from "remark-gfm";
+ import remarkParse from "remark-parse";
++import { decodeString } from "micromark-util-decode-string";
+ import { unified } from "unified";
+ import { isSafeNotePath } from "../navigation";
+ import {
+@@ -526,60 +527,54 @@ function isEscapedOccurrence(
+ }
+ 
+ /**
+- * Character references as micromark reads them in text: `&#123;`, `&#x1F600;`
+- * or a named `&amp;`-style reference.
++ * Character-reference spelling: `&#123;`, `&#x1F600;` or `&amp;`-style.
++ * Recognition is the decoder's job — this only bounds the candidate.
+  */
+-const REF_CHUNK = /&(?:#\d{1,7}|#[Xx][\dA-Fa-f]{1,6}|[A-Za-z][\dA-Za-z]{1,31});/y;
++const REF_SPELLING = /&(?:#\d{1,7}|#[Xx][\dA-Fa-f]{1,6}|[A-Za-z][\dA-Za-z]{1,31});/y;
++
++const ASCII_PUNCT = /[!-/:-@[-`{-~]/;
+ 
+ type ValueChunk = { vs: number; rs: number; vl: number; rl: number };
+ 
+ /**
+- * Tile a text node's decoded `value` against its raw source slice. Backslash
+- * escapes (`\!` → `!`) and character references (`&amp;` → `&`) make the two
+- * drift apart; each source chunk — escape pair, character reference, or one
+- * plain character — carries its decoded length (2 UTF-16 units for astral
+- * numeric references, 1 otherwise; the HTML named set is all BMP). Returns
+- * the chunk tiling or `null` when no consistent tiling exists (e.g. a
+- * `&bogus;`-style spelling the parser left literal — `refs: false` retries
+- * with every reference treated as literal text).
++ * Tile a text node's decoded `value` against its raw source slice exactly the
++ * way the decoder walks it (`decodeString` is the decoder the remark pipeline
++ * itself applies): backslash escapes, RECOGNIZED character references —
++ * decoded length taken from the decoder, so astral named references like
++ * `&Afr;` need no assumptions — and unrecognized spellings (`&bogus;`) kept
++ * verbatim one-for-one. Every chunk's decode is checked against `value`; any
++ * mismatch returns null and the caller falls back to the decoded text.
+  */
+-function valueSourceChunks(
+-  value: string,
+-  raw: string,
+-  refs: boolean,
+-): ValueChunk[] | null {
++function valueSourceChunks(value: string, raw: string): ValueChunk[] | null {
+   const chunks: ValueChunk[] = [];
+   let vi = 0;
+   let si = 0;
++  const push = (vl: number, rl: number, decoded: string): boolean => {
++    if (value.slice(vi, vi + vl) !== decoded) return false;
++    chunks.push({ vs: vi, rs: si, vl, rl });
++    vi += vl;
++    si += rl;
++    return true;
++  };
+   while (si < raw.length) {
+-    if (vi >= value.length) return null;
+-    if (raw[si] === "\\" && si + 1 < raw.length && value[vi] === raw[si + 1]) {
+-      chunks.push({ vs: vi, rs: si, vl: 1, rl: 2 });
+-      vi += 1;
+-      si += 2;
++    if (
++      raw[si] === "\\" &&
++      si + 1 < raw.length &&
++      ASCII_PUNCT.test(raw[si + 1])
++    ) {
++      if (!push(1, 2, raw[si + 1])) return null;
+       continue;
+     }
+-    let ref: RegExpExecArray | null = null;
+-    if (refs) {
+-      REF_CHUNK.lastIndex = si;
+-      ref = REF_CHUNK.exec(raw);
+-    }
+-    if (ref) {
+-      const numeric = /^&#(?:[Xx]([\dA-Fa-f]+)|(\d+));$/.exec(ref[0]);
+-      const decodedUnits =
+-        numeric && Number.parseInt(numeric[1] ?? numeric[2] ?? "0", numeric[1] ? 16 : 10) > 0xffff
+-          ? 2
+-          : 1;
+-      if (vi + decodedUnits > value.length) return null;
+-      chunks.push({ vs: vi, rs: si, vl: decodedUnits, rl: ref[0].length });
+-      vi += decodedUnits;
+-      si += ref[0].length;
+-      continue;
++    if (raw[si] === "&") {
++      REF_SPELLING.lastIndex = si;
++      const ref = REF_SPELLING.exec(raw);
++      if (ref) {
++        const decoded = decodeString(ref[0]);
++        if (!push(decoded.length, ref[0].length, decoded)) return null;
++        continue;
++      }
+     }
+-    if (raw[si] !== value[vi]) return null;
+-    chunks.push({ vs: vi, rs: si, vl: 1, rl: 1 });
+-    vi += 1;
+-    si += 1;
++    if (!push(1, 1, raw[si])) return null;
+   }
+   return vi === value.length ? chunks : null;
+ }
+@@ -587,7 +582,9 @@ function valueSourceChunks(
+ /**
+  * The raw source spelling of `value.slice(valueFrom, valueTo)` of a text
+  * node — what the author literally typed, escapes and character references
+- * included. `null` when the value-to-source mapping cannot be recovered.
++ * included. Display-only: shape checks and resolution always use the decoded
++ * value. `null` when the value-to-source mapping cannot be recovered (the
++ * caller then shows the decoded text rather than guessing).
+  */
+ function rawSourceSliceOf(
+   node: MdNode,
+@@ -606,8 +603,7 @@ function rawSourceSliceOf(
+     return null;
+   }
+   const raw = source.slice(start, end);
+-  const chunks =
+-    valueSourceChunks(value, raw, true) ?? valueSourceChunks(value, raw, false);
++  const chunks = valueSourceChunks(value, raw);
+   if (!chunks) return null;
+   const boundaryAt = (target: number): number | null => {
+     for (const chunk of chunks) {
+@@ -728,11 +724,17 @@ function headingLinkNode(label: string, heading: string): MdNode {
+ 
+ /**
+  * `![[target#heading]]` becomes a custom element handled by the `note-embed`
+- * component (the embed card / inert chip). The typed target rides along as
+- * plain string properties; the component closes over the preview's own
+- * resolver and embed options.
++ * component (the embed card / inert chip). `typed` is the raw source spelling
++ * (display only); `decoded` is the parser's decoded inner text — every shape
++ * check and the resolution input run on it, so encoded delimiters
++ * (`&#124;` → `|`, `&#94;` → `^`) defer exactly like literal ones.
+  */
+-function noteEmbedNode(typed: string, target: string, heading: string): MdNode {
++function noteEmbedNode(
++  typed: string,
++  decoded: string,
++  target: string,
++  heading: string,
++): MdNode {
+   return {
+     type: "noteEmbed",
+     children: [{ type: "text", value: typed }],
+@@ -740,6 +742,7 @@ function noteEmbedNode(typed: string, target: string, heading: string): MdNode {
+       hName: "note-embed",
+       hProperties: {
+         "data-embed-typed": typed,
++        "data-embed-decoded": decoded,
+         "data-embed-target": target,
+         "data-embed-heading": heading,
+       },
+@@ -775,10 +778,10 @@ function splitTextNode(
+     }
+     // `![[...]]` is an embed when the `!` immediately before `[[` was not
+     // escaped. The `!` is consumed into the embed node so the rendered
+-    // output never shows it. `typed` recovers the inner text from SOURCE
+-    // OFFSETS — exactly as typed, escapes and character references included
+-    // (`![[No\!pe]]` → `No\!pe`); only the resolver input (`parsed`) is the
+-    // decoded, normalized form.
++    // output never shows it. Display (`typed`) recovers the inner text from
++    // SOURCE OFFSETS — exactly as typed — while shape checks and the resolver
++    // input (`decoded`, `parsed`) use the decoded value; the two concerns
++    // never mix (`![[No\!pe]]` shows `No\!pe` but checks `No!pe`).
+     const marker = open - 1;
+     const isEmbed =
+       allowEmbed &&
+@@ -792,7 +795,7 @@ function splitTextNode(
+     }
+     if (isEmbed) {
+       const typed = rawSourceSliceOf(node, source, open + 2, close) ?? inner;
+-      out.push(noteEmbedNode(typed, parsed.target, parsed.heading));
++      out.push(noteEmbedNode(typed, inner, parsed.target, parsed.heading));
+       cursor = close + 2;
+       emitted = cursor;
+       continue;
+@@ -1216,11 +1219,17 @@ function inertEmbedChip(typed: string, depth: number): ReactNode {
+ }
+ 
+ export type NoteEmbedProps = {
+-  /** The embed exactly as typed between `![[` and `]]`. */
++  /** The embed's inner text in raw source spelling — display only. */
+   typed: string;
+-  /** Target note part (before `#`), as typed; empty for `![[#heading]]`. */
++  /**
++   * The parser's decoded inner text. Shape checks (`^`/`|` deferral) and the
++   * resolution input run on THIS, so encoded delimiters (`&#124;`, `&#94;`)
++   * defer exactly like literal ones.
++   */
++  decoded: string;
++  /** Target note part (before `#`), decoded and normalized; empty for `![[#heading]]`. */
+   target: string;
+-  /** Heading part (after `#`), as typed; empty for whole-note embeds. */
++  /** Heading part (after `#`), decoded and normalized; empty for whole-note embeds. */
+   heading: string;
+   currentPath?: string;
+   /** The containing preview's embed options; the target renders at depth + 1. */
+@@ -1241,6 +1250,7 @@ export type NoteEmbedProps = {
+  */
+ export function NoteEmbed({
+   typed,
++  decoded,
+   target,
+   heading,
+   currentPath,
+@@ -1251,8 +1261,9 @@ export function NoteEmbed({
+   const targetDepth = embed.depth + 1;
+ 
+   // Deferred shapes are never resolved — a note literally named `note^id.md`
+-  // must not stand in for a block embed of `note`.
+-  const deferred = typed.includes("^") || typed.includes("|");
++  // must not stand in for a block embed of `note`. Checked on the DECODED
++  // text: `&#94;`/`&#124;` spell `^`/`|` and defer just like literals.
++  const deferred = decoded.includes("^") || decoded.includes("|");
+ 
+   let resolvedPath: string | null = null;
+   if (!deferred) {
+@@ -1436,6 +1447,7 @@ export function NotePreview({
+           return (
+             <NoteEmbed
+               typed={String(props["data-embed-typed"] ?? "")}
++              decoded={String(props["data-embed-decoded"] ?? "")}
+               target={String(props["data-embed-target"] ?? "")}
+               heading={String(props["data-embed-heading"] ?? "")}
+               currentPath={currentPath}
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 984c712..58866a2 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -60,7 +60,7 @@ import {
+   type PaneLayoutNode,
+   type PaneSplitDir,
+ } from "./notes/paneState";
+-import TabBar, { SplitMenu } from "./notes/TabBar";
++import TabBar, { SplitMenu, paneChromeStyles } from "./notes/TabBar";
+ import PropertiesInspector from "./notes/PropertiesInspector";
+ import { collectFrontmatterKeys, parseProps } from "./notes/properties";
+ import { deriveCreatePath } from "./notes/wikilinkComplete";
+@@ -540,160 +540,435 @@ function TreeRows({
+ }
+ 
+ /**
+- * A non-focused pane's own editor/preview/draft for its open note. Drafts
+- * are keyed per path — the same keys the focused editor uses — so text typed
+- * here is exactly what the focused editor shows when this pane is focused,
+- * and it survives focus moves. Saving, renaming, history and the properties
+- * panel belong to the focused pane; a non-Note file here is a pointer to the
+- * focused pane, which owns the file routes.
++ * Bounded note read: authoritative metadata first, then the public note-read
++ * ceiling. A note above it is reported without buffering its bytes.
+  */
+-function SecondaryPaneView({
++async function readNoteBounded(
++  notePath: string,
++): Promise<{
++  note: Note | null;
++  limited: { size: number | null; limit: number } | null;
++}> {
++  if (typeof api.noteMetadata === "function") {
++    const meta = await api.noteMetadata(notePath);
++    if (meta.size > NOTE_READ_MAX_UI)
++      return {
++        note: null,
++        limited: { size: meta.size, limit: NOTE_READ_MAX_UI },
++      };
++  }
++  try {
++    const next =
++      typeof api.noteBounded === "function"
++        ? await api.noteBounded(notePath, NOTE_READ_MAX_UI)
++        : await api.note(notePath);
++    return { note: next, limited: null };
++  } catch (error) {
++    const over = tooLargeDetail(error, NOTE_READ_MAX_UI);
++    if (over) return { note: null, limited: over };
++    throw error;
++  }
++}
++
++/**
++ * A pane's own persistent editor (Task 16). Every pane keeps one mounted for
++ * its whole life: the editor instance and its undo history survive focus
++ * moves — focus only swaps the surrounding machinery (heading, toolbar,
++ * save, history) into the pane. The focused pane's chrome renders around this
++ * component in the leaf; this component owns the document.
++ *
++ * Reads mirror the focused editor's workspace gate exactly: a Markdown path
++ * goes through the canonical note API only under the same scoping `openPath`
++ * applies (the canonical workspace, or an un-adopted Notes surface); every
++ * other case — foreign-workspace paths included — reads through the
++ * workspace-scoped file route and drafts under the workspace-scoped file
++ * draft key. A background pane never reads another workspace's bytes through
++ * the canonical note API.
++ */
++type PaneSource =
++  | { kind: "note"; path: string; content: string; revision: string }
++  | {
++      kind: "file";
++      path: string;
++      workspaceId: string;
++      text: string;
++      revision: string;
++    }
++  | { kind: "info"; path: string; title: string; detail: string }
++  | { kind: "error"; path: string; message: string };
++
++/** One pane's read of one path under the focused editor's workspace gate. */
++async function readPaneSource(
++  path: string,
++  canonicalWorkspaceId: string | null,
++  currentWorkspaceId: string | null,
++): Promise<PaneSource> {
++  const noteApiIsScoped =
++    canonicalWorkspaceId !== null
++      ? currentWorkspaceId === canonicalWorkspaceId
++      : currentWorkspaceId === null;
++  if (isNotePath(path) && noteApiIsScoped) {
++    const read = await readNoteBounded(path);
++    if (read.note) {
++      return {
++        kind: "note",
++        path,
++        content: read.note.content,
++        revision: read.note.revision,
++      };
++    }
++    return {
++      kind: "info",
++      path,
++      title: "Note too large to open",
++      detail: `This note is above the ${formatSize(NOTE_READ_MAX_UI)} note-read limit, so no bytes were fetched. Open it with another tool or reduce it on disk.`,
++    };
++  }
++  // The workspace-scoped file route — the focused editor's fail-closed path
++  // for foreign workspaces and non-note files.
++  if (typeof api.file !== "function") {
++    throw new Error("This workspace does not expose file bytes.");
++  }
++  let workspaceId = currentWorkspaceId;
++  if (!workspaceId) {
++    const workspace = await api.workspace();
++    workspaceId = workspace.id;
++  }
++  // Authoritative metadata decides kind and bound before any byte read —
++  // the focused editor's refusal contract, mirrored exactly.
++  let metadata: WorkspaceFileMetadata | null = null;
++  if (typeof api.fileMetadata === "function") {
++    metadata = await api.fileMetadata(workspaceId, path);
++  }
++  const readLimit = metadata?.kind === "binary" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES;
++  if (
++    metadata &&
++    (isActiveFormat(metadata) ||
++      (metadata.kind === "binary" && !isSafeImage(metadata)))
++  ) {
++    return {
++      kind: "info",
++      path,
++      title: "Download only",
++      detail:
++        "This file has no inline pane preview. Use the focused pane to download or inspect it.",
++    };
++  }
++  if (metadata && metadata.size > readLimit) {
++    return {
++      kind: "info",
++      path,
++      title: "Preview limit reached",
++      detail: `This file is above the ${formatSize(readLimit)} read limit enforced for this read. Download it from the focused pane instead.`,
++    };
++  }
++  let contents: WorkspaceFileContents;
++  try {
++    contents =
++      typeof api.fileBounded === "function"
++        ? await api.fileBounded(workspaceId, path, readLimit)
++        : await api.file(workspaceId, path);
++  } catch (error) {
++    const over = tooLargeDetail(error, readLimit);
++    if (over) {
++      return {
++        kind: "info",
++        path,
++        title: "Preview limit reached",
++        detail: `This file is above the ${formatSize(MAX_TEXT_BYTES)} read limit enforced for this read. Download it from the focused pane instead.`,
++      };
++    }
++    throw error;
++  }
++  const file = contents.file;
++  const active = isActiveFormat(file);
++  const limit = file.kind === "binary" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES;
++  if (file.kind === "binary" || active || file.size > limit) {
++    return {
++      kind: "info",
++      path,
++      title: "Download only",
++      detail:
++        "This file has no inline pane preview. Use the focused pane to download or inspect it.",
++    };
++  }
++  const decoded = decodeEditableText(contents.bytes);
++  if (file.kind !== "text" || !decoded) {
++    return {
++      kind: "info",
++      path,
++      title: "Text editing unavailable",
++      detail:
++        "This text file could not be decoded losslessly. Download it from the focused pane instead.",
++    };
++  }
++  return {
++    kind: "file",
++    path,
++    workspaceId,
++    text: decoded.text,
++    revision: file.revision,
++  };
++}
++
++function PaneBody({
+   path,
++  focused,
++  preview,
++  historyOpen,
++  regionAllowed,
++  committedNote,
++  canonicalWorkspaceId,
++  currentWorkspaceId,
+   notePaths,
+   linkSettings,
+   onOpenNote,
++  onEdited,
++  historySlot,
++  previewSlot,
+ }: {
+   path: string | null;
++  focused: boolean;
++  /** The focused pane's Edit/Preview mode (machinery-owned). */
++  preview: boolean;
++  /** The focused pane's History mode (machinery-owned). */
++  historyOpen: boolean;
++  /** The focused machinery is showing this pane's document region. */
++  regionAllowed: boolean;
++  /** The machinery's committed note when it holds this pane's path. */
++  committedNote: Note | null;
++  canonicalWorkspaceId: string | null;
++  currentWorkspaceId: string | null;
+   notePaths: readonly string[];
+   linkSettings: WorkspaceLinkSettings | null;
+   onOpenNote: (path: string) => void;
++  /** Called after each edit (the machinery clears its message). */
++  onEdited: (next: string) => void;
++  historySlot?: ReactNode;
++  previewSlot?: ReactNode;
+ }) {
+-  const [note, setNote] = useState<Note | null>(null);
+-  const [status, setStatus] = useState<"loading" | "ready" | "error">(
+-    "loading",
+-  );
+-  const [loadError, setLoadError] = useState("");
+-  const [preview, setPreview] = useState(false);
+-  const isNote = !!path && isNotePath(path);
++  const [known, setKnown] = useState<PaneSource | null>(null);
++  const [loading, setLoading] = useState(false);
++  const [internalPreview, setInternalPreview] = useState(false);
+ 
++  const committedForPath =
++    committedNote && committedNote.path === path ? committedNote : null;
++
++  // Adopt the machinery's committed bytes for this path (fresh after saves
++  // and re-reads) so the editor's fallback never regresses to a stale copy.
+   useEffect(() => {
+-    if (!path || !isNotePath(path)) {
+-      setNote(null);
+-      setStatus("ready");
++    if (!committedForPath) return;
++    const committed = committedForPath;
++    setKnown((prev) =>
++      prev &&
++      prev.kind === "note" &&
++      prev.path === committed.path &&
++      prev.content === committed.content &&
++      prev.revision === committed.revision
++        ? prev
++        : {
++            kind: "note",
++            path: committed.path,
++            content: committed.content,
++            revision: committed.revision,
++          },
++    );
++  }, [committedForPath]);
++
++  // The pane's own scoped read when nobody holds bytes for this path yet
++  // (background panes, and fresh panes before the focused load lands).
++  useEffect(() => {
++    if (!path) {
++      setKnown(null);
++      setLoading(false);
+       return;
+     }
++    if (committedForPath) return;
++    // The focused machinery owns this path without a document region (a
++    // general file, a note limit, a failed read): nothing to render here.
++    if (focused && !regionAllowed) return;
++    // Already loaded for this path — keep it across focus moves.
++    if (known?.path === path) return;
+     let live = true;
+-    setStatus("loading");
+-    setLoadError("");
++    setLoading(true);
+     void (async () => {
+       try {
+-        const read =
+-          typeof api.noteBounded === "function"
+-            ? await api.noteBounded(path, NOTE_READ_MAX_UI)
+-            : await api.note(path);
++        const source = await readPaneSource(
++          path,
++          canonicalWorkspaceId,
++          currentWorkspaceId,
++        );
+         if (!live) return;
+-        setNote(read);
+-        setStatus("ready");
++        setKnown((prev) => (prev && prev.path !== path ? prev : source));
+       } catch (error) {
+         if (!live) return;
+-        setLoadError(
+-          (error as Error).message || "This note could not be loaded here.",
++        setKnown((prev) =>
++          prev && prev.path !== path
++            ? prev
++            : {
++                kind: "error",
++                path,
++                message:
++                  (error as Error).message ||
++                  "This note could not be loaded here.",
++              },
+         );
+-        setStatus("error");
++      } finally {
++        if (live) setLoading(false);
+       }
+     })();
+     return () => {
+       live = false;
+     };
+-  }, [path]);
++  }, [
++    path,
++    committedForPath,
++    focused,
++    regionAllowed,
++    canonicalWorkspaceId,
++    currentWorkspaceId,
++  ]);
+ 
+-  const [draft, setDraft] = useDraft(
+-    note ? draftKey(note.path) : null,
+-    note?.content ?? "",
++  // The committed bytes behind this pane's editor. `known` is kept fresh from
++  // the machinery's committed note and the pane's own scoped read, so the
++  // value is stable across focus moves (the undo-critical invariant).
++  const source: PaneSource | null = committedForPath
++    ? {
++        kind: "note",
++        path: committedForPath.path,
++        content: committedForPath.content,
++        revision: committedForPath.revision,
++      }
++    : known && known.path === path
++      ? known
++      : null;
++  const noteSource = source?.kind === "note" ? source : null;
++  const fileSource = source?.kind === "file" ? source : null;
++  const [noteDraft, setNoteDraft] = useDraft(
++    noteSource ? draftKey(noteSource.path) : null,
++    noteSource?.content ?? "",
++  );
++  const [fileDraft, setFileDraft] = useDraft(
++    fileSource
++      ? fileDraftKey(
++          fileSource.workspaceId,
++          fileSource.path,
++          canonicalWorkspaceId,
++        )
++      : null,
++    fileSource?.text ?? "",
+   );
+-  const dirty = !!note && draft !== note.content;
+ 
+-  if (!path) {
+-    return (
+-      <div className="pane-secondary-body">
+-        <p className="muted">This pane has no open note.</p>
+-      </div>
+-    );
+-  }
++  const showPreview = (focused ? preview : internalPreview) && !!noteSource;
++  const showHistory = focused && historyOpen;
++  const showRegion = focused ? regionAllowed : !!source;
++  const dirty =
++    source?.kind === "note"
++      ? noteDraft !== source.content
++      : source?.kind === "file"
++        ? fileDraft !== source.text
++        : false;
++
+   return (
+     <>
+-      <div className="pane-secondary-head">
+-        <h3>{path}</h3>
+-        <span
+-          className={"save-indicator " + (dirty ? "warning-text" : "muted")}
++      {focused ? null : (
++        <div className="pane-secondary-head">
++          <h3>{path ?? "Empty"}</h3>
++          <span
++            className={"save-indicator " + (dirty ? "warning-text" : "muted")}
++          >
++            {dirty
++              ? "● Unsaved changes"
++              : isDemo
++                ? "✓ In browser"
++                : "✓ On disk"}
++          </span>
++        </div>
++      )}
++      {focused || !noteSource ? null : (
++        <div
++          className="segmented pane-secondary-modes"
++          role="group"
++          aria-label="Pane note mode"
+         >
+-          {dirty
+-            ? "● Unsaved changes"
+-            : isDemo
+-              ? "✓ In browser"
+-              : "✓ On disk"}
+-        </span>
+-      </div>
+-      {status === "loading" ? (
++          <button
++            type="button"
++            className={!internalPreview ? "selected" : ""}
++            aria-pressed={!internalPreview}
++            onClick={() => setInternalPreview(false)}
++          >
++            Edit
++          </button>
++          <button
++            type="button"
++            className={internalPreview ? "selected" : ""}
++            aria-pressed={internalPreview}
++            onClick={() => setInternalPreview(true)}
++          >
++            Preview
++          </button>
++        </div>
++      )}
++      {showRegion && showHistory ? (
++        historySlot ?? null
++      ) : showRegion && showPreview ? (
++        previewSlot ?? (
++          <NotePreview
++            content={noteDraft}
++            currentPath={path ?? undefined}
++            onOpenNote={onOpenNote}
++            resolveNotePath={(target, context) =>
++              resolveObsidianNotePath(
++                target,
++                notePaths,
++                context.currentPath,
++                linkSettings,
++              )
++            }
++          />
++        )
++      ) : showRegion && noteSource ? (
++        <NoteEditor
++          value={noteDraft}
++          currentPath={path ?? undefined}
++          noteNames={notePaths}
++          linkSettings={linkSettings}
++          onOpenNote={onOpenNote}
++          onChange={(next) => {
++            setNoteDraft(next);
++            onEdited(next);
++          }}
++        />
++      ) : showRegion && fileSource ? (
++        <textarea
++          className="markdown-editor text-file-editor"
++          aria-label="Text file editor"
++          spellCheck={false}
++          value={fileDraft}
++          onChange={(e) => {
++            setFileDraft(e.target.value);
++            onEdited(e.target.value);
++          }}
++        />
++      ) : showRegion && source?.kind === "info" ? (
++        <div className="general-file" role="note">
++          <h3>{source.title}</h3>
++          <p>{source.detail}</p>
++        </div>
++      ) : showRegion && source?.kind === "error" ? (
++        <div className="pane-secondary-body" role="alert">
++          <p>{source.message}</p>
++        </div>
++      ) : focused ? null : loading ? (
+         <p className="pane-secondary-body muted" role="status">
+           Loading note…
+         </p>
+-      ) : status === "error" ? (
+-        <p className="pane-secondary-body" role="alert">
+-          This pane's note could not be loaded: {loadError} Focus the pane to
+-          retry from the editor.
+-        </p>
+-      ) : !isNote ? (
+-        <div className="pane-secondary-body">
+-          <div className="general-file" role="note">
+-            <h3>Work in the focused pane</h3>
+-            <p>
+-              Files that are not Markdown notes are edited and downloaded from
+-              the focused pane. Click this pane's tab to focus it.
+-            </p>
+-          </div>
+-        </div>
++      ) : path ? (
++        <p className="pane-secondary-body muted">Nothing is open here.</p>
+       ) : (
+-        <>
+-          <div
+-            className="segmented pane-secondary-modes"
+-            role="group"
+-            aria-label="Pane note mode"
+-          >
+-            <button
+-              type="button"
+-              className={!preview ? "selected" : ""}
+-              aria-pressed={!preview}
+-              onClick={() => setPreview(false)}
+-            >
+-              Edit
+-            </button>
+-            <button
+-              type="button"
+-              className={preview ? "selected" : ""}
+-              aria-pressed={preview}
+-              onClick={() => setPreview(true)}
+-            >
+-              Preview
+-            </button>
+-          </div>
+-          {preview ? (
+-            <NotePreview
+-              content={draft}
+-              currentPath={path}
+-              onOpenNote={onOpenNote}
+-              resolveNotePath={(target, context) =>
+-                resolveObsidianNotePath(
+-                  target,
+-                  notePaths,
+-                  context.currentPath,
+-                  linkSettings,
+-                )
+-              }
+-            />
+-          ) : (
+-            <NoteEditor
+-              value={draft}
+-              currentPath={path}
+-              noteNames={notePaths}
+-              linkSettings={linkSettings}
+-              onOpenNote={onOpenNote}
+-              onChange={(next) => {
+-                setDraft(next);
+-              }}
+-            />
+-          )}
+-        </>
++        <p className="pane-secondary-body muted">
++          This pane has no open note.
++        </p>
+       )}
+     </>
+   );
+@@ -1263,36 +1538,6 @@ export function XWorkspace({
+     DraftStore.set(key, latest, savedValue);
+   }
+ 
+-  /**
+-   * Bounded note read: authoritative metadata first, then the public note-read
+-   * ceiling. A note above it is reported without buffering its bytes.
+-   */
+-  async function readNoteBounded(
+-    notePath: string,
+-  ): Promise<{
+-    note: Note | null;
+-    limited: { size: number | null; limit: number } | null;
+-  }> {
+-    if (typeof api.noteMetadata === "function") {
+-      const meta = await api.noteMetadata(notePath);
+-      if (meta.size > NOTE_READ_MAX_UI)
+-        return {
+-          note: null,
+-          limited: { size: meta.size, limit: NOTE_READ_MAX_UI },
+-        };
+-    }
+-    try {
+-      const next =
+-        typeof api.noteBounded === "function"
+-          ? await api.noteBounded(notePath, NOTE_READ_MAX_UI)
+-          : await api.note(notePath);
+-      return { note: next, limited: null };
+-    } catch (error) {
+-      const over = tooLargeDetail(error, NOTE_READ_MAX_UI);
+-      if (over) return { note: null, limited: over };
+-      throw error;
+-    }
+-  }
+ 
+   /** Record a note view change in the Ctrl/Cmd+[ / ] note open history. */
+   function recordNoteView(path: string) {
+@@ -2754,18 +2999,40 @@ export function XWorkspace({
+     ? "This browser demo did not load these bytes, so download is unavailable."
+     : "Use Download to open the exact authenticated bytes.";
+ 
++  /**
++   * Detach the machinery's document. Focusing or closing onto an empty pane
++   * shows the empty state — never another pane's note. Nothing is discarded:
++   * drafts are keyed per path and stay in DraftStore.
++   */
++  function detachSelection() {
++    beginSelection();
++    beginSelectionIdentity();
++    setNote(null);
++    setGeneralFile(null);
++    setNoteLimit(null);
++    setPreview(false);
++    setForm(null);
++    setHistoryOpen(false);
++    setError("");
++    setMessage("");
++    syncUrl(undefined, true, workspaceIdRef.current);
++  }
++
+   /**
+    * Focus a pane. The focused pane's note is what the editor machinery, the
+    * URL and the backlinks rail show. Switching focus loads that pane's note
+    * but records no note open — the nav history records the focused pane's
+    * opens — and never discards the leaving pane's draft: drafts are keyed per
+-   * path and stay in DraftStore across focus moves.
++   * path and stay in DraftStore across focus moves. An empty pane detaches
++   * the machinery instead of keeping the previous pane's document.
+    */
+   function focusPane(paneId: string) {
+     const pane = paneState.panes.find((candidate) => candidate.id === paneId);
+     if (!pane || pane.id === paneState.activeId) return;
+     dispatchPane({ type: "focus", paneId });
+-    if (pane.path && pane.path !== activePathRef.current) {
++    if (!pane.path) {
++      detachSelection();
++    } else if (pane.path !== activePathRef.current) {
+       void openPath(pane.path, { switchFocus: true });
+     }
+   }
+@@ -2777,7 +3044,9 @@ export function XWorkspace({
+     dispatchPane({ type: "close", paneId });
+     if (next.activeId !== paneState.activeId) {
+       const neighbor = next.panes.find((pane) => pane.id === next.activeId);
+-      if (neighbor?.path && neighbor.path !== activePathRef.current) {
++      if (!neighbor?.path) {
++        detachSelection();
++      } else if (neighbor.path !== activePathRef.current) {
+         void openPath(neighbor.path, { switchFocus: true });
+       }
+     }
+@@ -2803,7 +3072,8 @@ export function XWorkspace({
+     const target = event.target as HTMLElement;
+     if (
+       target.closest(
+-        ".cm-content, textarea, input, select, [contenteditable='true']",
++        ".cm-content, textarea, input, select, [contenteditable='true'], " +
++          ".note-preview, .hover-preview__card, img, picture, video, svg, canvas",
+       )
+     ) {
+       return;
+@@ -2826,7 +3096,7 @@ export function XWorkspace({
+       ? note.path
+       : null;
+ 
+-  const editorBody = (
++  const editorAbove = (
+     <>
+         {error && (
+           <div role="alert" className="notice error">
+@@ -3049,104 +3319,6 @@ export function XWorkspace({
+                 Save note
+               </button>
+             </div>
+-            {historyOpen ? (
+-              <section className="note-history" aria-label="Note history">
+-                {dirty && (
+-                  <p className="history-warning" role="note">
+-                    Unsaved edits are not part of any snapshot. Restoring this
+-                    file refreshes the editor from the checkpoint and discards
+-                    your draft.
+-                  </p>
+-                )}
+-                {historyTarget ? (
+-                  <FileHistory
+-                    key={note.path}
+-                    workspaceId={historyTarget.id}
+-                    workspaceName={historyTarget.name}
+-                    path={note.path}
+-                    draftVersion={() => {
+-                      const current = noteRef.current;
+-                      return current
+-                        ? (DraftStore.get(draftKey(current.path)) ?? null)
+-                        : null;
+-                    }}
+-                    onRestored={handleRestored}
+-                    onRestoreUncertain={handleRestoreUncertain}
+-                  />
+-                ) : historyError ? (
+-                  <div className="history-unavailable" role="alert">
+-                    <p>History is unavailable: {historyError}</p>
+-                    <button
+-                      type="button"
+-                      onClick={() => void loadHistoryTarget()}
+-                      disabled={historyLoading}
+-                    >
+-                      Try again
+-                    </button>
+-                  </div>
+-                ) : (
+-                  <p className="history-loading" role="status">
+-                    Connecting to workspace history…
+-                  </p>
+-                )}
+-              </section>
+-            ) : preview ? (
+-              <>
+-                <div className="link-format-note" role="note">
+-                  {linkSettingsStatus === "ready" && linkSettings
+-                    ? linkSettings.source === "obsidian"
+-                      ? `Links resolve with this workspace's Obsidian settings: ${linkModeLabel(linkSettings)}.`
+-                      : `No Obsidian settings were found; links resolve with the documented defaults (${linkModeLabel(linkSettings)}).`
+-                    : linkSettingsStatus === "error"
+-                      ? `Obsidian link settings are unavailable (${linkSettingsError}); unqualified links stay inert, only ./ ../ and / links resolve.`
+-                      : linkSettingsStatus === "unsupported"
+-                        ? "This workspace does not expose Obsidian link settings; unqualified links stay inert, only ./ ../ and / links resolve."
+-                        : "Checking this workspace's Obsidian link settings; unqualified links stay inert until the format is known."}
+-                  {linkSettingsStatus === "error" && (
+-                    <button
+-                      type="button"
+-                      className="link-settings-retry"
+-                      onClick={() => void loadLinkSettings()}
+-                    >
+-                      Retry link settings
+-                    </button>
+-                  )}
+-                </div>
+-                <NotePreview
+-                  content={draft}
+-                  currentPath={note.path}
+-                  onOpenNote={requestOpen}
+-                  onCreateNote={createFromLink}
+-                  resolveNotePath={(target, context) =>
+-                    resolveObsidianNotePath(
+-                      target,
+-                      notePaths,
+-                      context.currentPath,
+-                      linkSettingsStatus === "ready" ? linkSettings : null,
+-                    )
+-                  }
+-                  resolveAssetUrl={resolveAssetUrl}
+-                />
+-              </>
+-            ) : (
+-              <NoteEditor
+-                value={draft}
+-                currentPath={note.path}
+-                noteNames={notePaths}
+-                linkSettings={
+-                  linkSettingsStatus === "ready" ? linkSettings : null
+-                }
+-                onOpenNote={requestOpen}
+-                onChange={(next) => {
+-                  setDraft(next);
+-                  setMessage("");
+-                }}
+-              />
+-            )}
+-            <div className="editor-footer">
+-              <span>UTF-8 · Markdown · HTML stays text</span>
+-              <span>rev {note.revision.slice(0, 8)}</span>
+-            </div>
+           </>
+         ) : view === "files" && generalFile && activeFile ? (
+           <>
+@@ -3329,9 +3501,108 @@ export function XWorkspace({
+   );
+ 
+   /**
+-   * Nested pane rendering. The focused leaf runs the full editor machinery
+-   * (rename, trash, history, properties); every other pane runs its own
+-   * editor/preview/draft for its open note.
++   * The focused pane's document region slots (Task 16): the editor instance
++   * itself lives in `PaneBody` and survives focus moves; the history panel
++   * and the rich preview slot in around it while the pane is focused.
++   */
++  const noteHistorySection = note ? (
++              <section className="note-history" aria-label="Note history">
++                {dirty && (
++                  <p className="history-warning" role="note">
++                    Unsaved edits are not part of any snapshot. Restoring this
++                    file refreshes the editor from the checkpoint and discards
++                    your draft.
++                  </p>
++                )}
++                {historyTarget ? (
++                  <FileHistory
++                    key={note.path}
++                    workspaceId={historyTarget.id}
++                    workspaceName={historyTarget.name}
++                    path={note.path}
++                    draftVersion={() => {
++                      const current = noteRef.current;
++                      return current
++                        ? (DraftStore.get(draftKey(current.path)) ?? null)
++                        : null;
++                    }}
++                    onRestored={handleRestored}
++                    onRestoreUncertain={handleRestoreUncertain}
++                  />
++                ) : historyError ? (
++                  <div className="history-unavailable" role="alert">
++                    <p>History is unavailable: {historyError}</p>
++                    <button
++                      type="button"
++                      onClick={() => void loadHistoryTarget()}
++                      disabled={historyLoading}
++                    >
++                      Try again
++                    </button>
++                  </div>
++                ) : (
++                  <p className="history-loading" role="status">
++                    Connecting to workspace history…
++                  </p>
++                )}
++              </section>
++  ) : null;
++
++  const notePreviewSlot = note ? (
++              <>
++                <div className="link-format-note" role="note">
++                  {linkSettingsStatus === "ready" && linkSettings
++                    ? linkSettings.source === "obsidian"
++                      ? `Links resolve with this workspace's Obsidian settings: ${linkModeLabel(linkSettings)}.`
++                      : `No Obsidian settings were found; links resolve with the documented defaults (${linkModeLabel(linkSettings)}).`
++                    : linkSettingsStatus === "error"
++                      ? `Obsidian link settings are unavailable (${linkSettingsError}); unqualified links stay inert, only ./ ../ and / links resolve.`
++                      : linkSettingsStatus === "unsupported"
++                        ? "This workspace does not expose Obsidian link settings; unqualified links stay inert, only ./ ../ and / links resolve."
++                        : "Checking this workspace's Obsidian link settings; unqualified links stay inert until the format is known."}
++                  {linkSettingsStatus === "error" && (
++                    <button
++                      type="button"
++                      className="link-settings-retry"
++                      onClick={() => void loadLinkSettings()}
++                    >
++                      Retry link settings
++                    </button>
++                  )}
++                </div>
++                <NotePreview
++                  content={draft}
++                  currentPath={note.path}
++                  onOpenNote={requestOpen}
++                  onCreateNote={createFromLink}
++                  resolveNotePath={(target, context) =>
++                    resolveObsidianNotePath(
++                      target,
++                      notePaths,
++                      context.currentPath,
++                      linkSettingsStatus === "ready" ? linkSettings : null,
++                    )
++                  }
++                  resolveAssetUrl={resolveAssetUrl}
++                />
++              </>
++  ) : null;
++
++  const editorBelow = (
++    <>
++      {view === "files" && !noteLimit && note ? (
++            <div className="editor-footer">
++              <span>UTF-8 · Markdown · HTML stays text</span>
++              <span>rev {note.revision.slice(0, 8)}</span>
++            </div>
++      ) : null}
++    </>
++  );
++
++  /**
++   * Nested pane rendering. Every pane keeps its own editor instance mounted
++   * for its whole life (`PaneBody`); the focused leaf wraps it in the full
++   * editor machinery (rename, trash, history, properties).
+    */
+   function renderPaneLayout(node: PaneLayoutNode | null): ReactNode {
+     if (!node) return null;
+@@ -3344,7 +3615,7 @@ export function XWorkspace({
+           className={"pane-leaf" + (focused ? " pane-leaf--focused" : "")}
+           data-pane-id={pane.id}
+         >
+-          {paneState.panes.length > 1 && (
++          {paneState.panes.length > 1 ? (
+             <TabBar
+               pane={pane}
+               active={focused}
+@@ -3352,17 +3623,25 @@ export function XWorkspace({
+               onClose={() => closePaneById(pane.id)}
+               onSplit={(dir) => splitPaneById(pane.id, dir)}
+             />
+-          )}
+-          {focused ? (
+-            editorBody
+-          ) : (
+-            <SecondaryPaneView
+-              path={pane.path}
+-              notePaths={notePaths}
+-              linkSettings={linkSettingsStatus === "ready" ? linkSettings : null}
+-              onOpenNote={requestOpen}
+-            />
+-          )}
++          ) : null}
++          {focused ? editorAbove : null}
++          <PaneBody
++            path={pane.path}
++            focused={focused}
++            preview={preview}
++            historyOpen={historyOpen}
++            regionAllowed={view === "files" && !noteLimit && !!note}
++            committedNote={note && note.path === pane.path ? note : null}
++            canonicalWorkspaceId={canonicalWorkspaceIdRef.current}
++            currentWorkspaceId={workspaceIdRef.current}
++            notePaths={notePaths}
++            linkSettings={linkSettingsStatus === "ready" ? linkSettings : null}
++            onOpenNote={requestOpen}
++            onEdited={() => setMessage("")}
++            historySlot={focused && historyOpen ? noteHistorySection : null}
++            previewSlot={focused ? notePreviewSlot : null}
++          />
++          {focused ? editorBelow : null}
+         </section>
+       );
+     }
+@@ -3704,13 +3983,8 @@ export function XWorkspace({
+         className="editor-pane"
+         onContextMenu={handlePaneContextMenu}
+       >
+-        {paneState.panes.length === 1 ? (
+-          editorBody
+-        ) : (
+-          <div className="pane-tree">
+-            {renderPaneLayout(paneLayout(paneState.panes))}
+-          </div>
+-        )}
++        <style>{paneChromeStyles}</style>
++        {renderPaneLayout(paneLayout(paneState))}
+         {splitMenu && (
+           <SplitMenu
+             x={splitMenu.x}
+diff --git a/src/components/notes/TabBar.tsx b/src/components/notes/TabBar.tsx
+index a789986..5b49a27 100644
+--- a/src/components/notes/TabBar.tsx
++++ b/src/components/notes/TabBar.tsx
+@@ -16,7 +16,8 @@ import type { Pane, PaneSplitDir } from "./paneState";
+  * offer exactly the same menu.
+  */
+ 
+-const styles = `
++/** Pane chrome (tabs, split menu, pane layout) — token-only styles. */
++export const paneChromeStyles = `
+   .pane-tab-bar {
+     display: flex;
+     align-items: center;
+@@ -106,26 +107,15 @@ const styles = `
+     background: var(--hover);
+     outline: none;
+   }
++  /* Leaves keep the editor pane's block flow (single-pane parity: no
++     visible chrome change until split); leaves inside a split scroll on
++     their own. */
+   .pane-leaf {
+-    display: flex;
+-    flex-direction: column;
+-    min-width: 0;
+-    min-height: 0;
+-    overflow: auto;
+-  }
+-  .pane-leaf > .editor-pane-body {
+-    min-width: 0;
+-  }
+-  .pane-tree {
+-    display: flex;
+-    align-items: stretch;
+     min-width: 0;
+     min-height: 0;
+-    flex: 1;
+   }
+   .pane-split {
+     display: flex;
+-    flex: 1;
+     min-width: 0;
+     min-height: 0;
+   }
+@@ -138,6 +128,11 @@ const styles = `
+   .pane-split > .pane-leaf,
+   .pane-split > .pane-split {
+     flex: 1 1 0;
++    min-width: 0;
++    min-height: 0;
++  }
++  .pane-split > .pane-leaf {
++    overflow: auto;
+   }
+   .pane-split[data-dir="right"] > * + * {
+     border-left: 1px solid var(--border);
+@@ -193,12 +188,13 @@ export function SplitMenu({ x, y, onSplit, onClose }: SplitMenuProps) {
+   }, [onClose]);
+   return (
+     <>
+-      <style>{styles}</style>
++      <style>{paneChromeStyles}</style>
+       <div
+         className="pane-split-menu-backdrop"
+         onMouseDown={onClose}
+         onContextMenu={(event) => {
+           event.preventDefault();
++          event.stopPropagation();
+           onClose();
+         }}
+       />
+@@ -262,11 +258,14 @@ export default function TabBar({
+       role="tablist"
+       aria-label="Note tabs"
+       onContextMenu={(event) => {
++        // The tab owns its split menu: never let the event bubble into the
++        // pane's own context-menu handler (which would open a second menu).
+         event.preventDefault();
++        event.stopPropagation();
+         setMenu({ x: event.clientX, y: event.clientY });
+       }}
+     >
+-      <style>{styles}</style>
++      <style>{paneChromeStyles}</style>
+       <button
+         type="button"
+         role="tab"
+diff --git a/src/components/notes/decorations.ts b/src/components/notes/decorations.ts
+index bc9a989..0653131 100644
+--- a/src/components/notes/decorations.ts
++++ b/src/components/notes/decorations.ts
+@@ -17,6 +17,7 @@ import {
+ } from "@lezer/markdown";
+ import { createElement } from "react";
+ import { createRoot, type Root } from "react-dom/client";
++import { decodeString } from "micromark-util-decode-string";
+ import { unified } from "unified";
+ import remarkGfm from "remark-gfm";
+ import remarkParse from "remark-parse";
+@@ -177,8 +178,10 @@ type MdNode = {
+ };
+ 
+ type EmbedText = Span & {
+-  /** The embed exactly as typed between `![[` and `]]`. */
++  /** The embed's inner text in raw source spelling — display only. */
+   typed: string;
++  /** The decoded inner text: shape checks and resolution run on it. */
++  decoded: string;
+   target: string;
+   heading: string;
+ };
+@@ -242,13 +245,18 @@ function remarkFacts(text: string): RemarkFacts {
+       continue;
+     }
+     const inner = match[1];
+-    const hash = inner.indexOf("#");
+-    const target = (hash === -1 ? inner : inner.slice(0, hash)).trim();
+-    const heading = hash === -1 ? "" : inner.slice(hash + 1).trim();
++    // Display keeps the raw spelling; the decoded text drives the shape
++    // checks and the resolution input (encoded `&#124;`/`&#94;` spell
++    // `|`/`^` and defer exactly like literals).
++    const decoded = decodeString(inner);
++    const hash = decoded.indexOf("#");
++    const target = (hash === -1 ? decoded : decoded.slice(0, hash)).trim();
++    const heading = hash === -1 ? "" : decoded.slice(hash + 1).trim();
+     embeds.push({
+       from,
+       to,
+       typed: inner,
++      decoded,
+       target,
+       heading,
+     });
+@@ -496,8 +504,10 @@ export function buildDecorations(
+ }
+ 
+ export type NoteEmbedWidgetSpec = {
+-  /** The embed exactly as typed between `![[` and `]]`. */
++  /** The embed's inner text in raw source spelling — display only. */
+   typed: string;
++  /** The decoded inner text: shape checks and resolution run on it. */
++  decoded: string;
+   target: string;
+   heading: string;
+   currentPath?: string;
+@@ -525,6 +535,7 @@ export class NoteEmbedWidget extends WidgetType {
+   eq(other: NoteEmbedWidget): boolean {
+     return (
+       other.spec.typed === this.spec.typed &&
++      other.spec.decoded === this.spec.decoded &&
+       other.spec.target === this.spec.target &&
+       other.spec.heading === this.spec.heading &&
+       other.spec.currentPath === this.spec.currentPath &&
+@@ -542,6 +553,7 @@ export class NoteEmbedWidget extends WidgetType {
+     this.root.render(
+       createElement(NoteEmbed, {
+         typed: spec.typed,
++        decoded: spec.decoded,
+         target: spec.target,
+         heading: spec.heading,
+         currentPath: spec.currentPath,
+@@ -606,6 +618,7 @@ export function buildEmbedBlocks(
+         block: true,
+         widget: new NoteEmbedWidget({
+           typed: embed.typed,
++          decoded: embed.decoded,
+           target: embed.target,
+           heading: embed.heading,
+           currentPath,
+diff --git a/src/components/notes/paneState.ts b/src/components/notes/paneState.ts
+index 54f282e..17e56b9 100644
+--- a/src/components/notes/paneState.ts
++++ b/src/components/notes/paneState.ts
+@@ -4,15 +4,19 @@
+  * The model is deliberately small: an ordered list of panes, each holding at
+  * most one open path, plus the id of the focused pane. The `openNote` flow
+  * opens into the focused pane (`openInActive`); a split inserts a new pane in
+- * place — right after the pane it split from — copying that pane's path and
+- * focusing the new pane (`splitPane`); closing removes a pane and focuses a
+- * neighbor, and the only pane is never closed (`closePane`).
++ * place — right after the pane it split from — copying that pane's path (the
++ * split source, i.e. the context-menu target; that is the documented contract
++ * even when the source is not the active pane) and focusing the new pane
++ * (`splitPane`); closing removes a pane and focuses a neighbor, and the only
++ * pane is never closed (`closePane`).
+  *
+- * `dir` on a pane records the split direction that created it, relative to
+- * the pane before it in the list ("right" = beside it, "down" = below it).
+- * `paneLayout` turns the flat list into nested split rows/columns for
+- * rendering; with mixed directions the nesting is right-associative (the
+- * geometry is deterministic and each split stays adjacent to its source).
++ * The flat pane list cannot express a real split tree (splitting A right and
++ * then A down must keep B beside A with C below A), so the state carries
++ * internal layout metadata: `tree` records exactly the in-place split
++ * structure the user built. The public `panes` list (order, ids, paths, and
++ * the `dir` that created each pane) is unchanged; rendering derives from the
++ * tree (`paneLayout`) and falls back to the `dir` spine for states built
++ * without one.
+  *
+  * Pure and DOM-free so the whole pane model is unit-testable without a
+  * component.
+@@ -26,13 +30,28 @@ export type PaneSplitDir = "right" | "down";
+ export type Pane = {
+   id: string;
+   path: string | null;
+-  /** How this pane sits relative to the pane before it (unset on the first). */
++  /** The split direction that created this pane (unset on the first). */
+   dir?: PaneSplitDir;
+ };
+ 
++/**
++ * Internal layout metadata: the in-place split tree. Leaves reference panes
++ * by id; a split's children are [before, after] along its direction ("right"
++ * = [left, right], "down" = [above, below]).
++ */
++export type PaneSplitTree =
++  | { kind: "leaf"; paneId: string }
++  | {
++      kind: "split";
++      dir: PaneSplitDir;
++      children: [PaneSplitTree, PaneSplitTree];
++    };
++
+ export type PaneState = {
+   panes: Pane[];
+   activeId: string;
++  /** Layout metadata maintained alongside the pane list; see `paneLayout`. */
++  tree?: PaneSplitTree;
+ };
+ 
+ export type PaneAction =
+@@ -45,7 +64,11 @@ export type PaneAction =
+ 
+ /** One empty pane, focused. The layout starts fresh on every reload. */
+ export function initialPaneState(): PaneState {
+-  return { panes: [{ id: "pane-1", path: null }], activeId: "pane-1" };
++  return {
++    panes: [{ id: "pane-1", path: null }],
++    activeId: "pane-1",
++    tree: { kind: "leaf", paneId: "pane-1" },
++  };
+ }
+ 
+ /** Smallest unused pane id — deterministic across runs (pane-1, pane-2, …). */
+@@ -70,17 +93,59 @@ export function openInActive(state: PaneState, path: string): PaneState {
+ /** Close the focused pane's tab: the pane shows no note. */
+ export function clearActive(state: PaneState): PaneState {
+   const panes = state.panes.map((pane) =>
+-    pane.id === state.activeId && pane.path !== null ? { ...pane, path: null } : pane,
++    pane.id === state.activeId && pane.path !== null
++      ? { ...pane, path: null }
++      : pane,
+   );
+   return panes.some((pane, index) => pane !== state.panes[index])
+     ? { ...state, panes }
+     : state;
+ }
+ 
++/** Replace `paneId`'s leaf with an in-place split of it and the new leaf. */
++function insertSplit(
++  tree: PaneSplitTree,
++  paneId: string,
++  newId: string,
++  dir: PaneSplitDir,
++): PaneSplitTree {
++  if (tree.kind === "leaf") {
++    return tree.paneId === paneId
++      ? {
++          kind: "split",
++          dir,
++          children: [
++            { kind: "leaf", paneId: tree.paneId },
++            { kind: "leaf", paneId: newId },
++          ],
++        }
++      : tree;
++  }
++  return {
++    ...tree,
++    children: [
++      insertSplit(tree.children[0], paneId, newId, dir),
++      insertSplit(tree.children[1], paneId, newId, dir),
++    ],
++  };
++}
++
++/** Remove a leaf, collapsing its parent split around the surviving sibling. */
++function removeLeaf(tree: PaneSplitTree, paneId: string): PaneSplitTree | null {
++  if (tree.kind === "leaf") {
++    return tree.paneId === paneId ? null : tree;
++  }
++  const before = removeLeaf(tree.children[0], paneId);
++  const after = removeLeaf(tree.children[1], paneId);
++  if (before && after) return { ...tree, children: [before, after] };
++  return before ?? after;
++}
++
+ /**
+  * Split a pane in place: the new pane is inserted right after `paneId`,
+  * copies that pane's path (the split source), and becomes the focused pane.
+- * An unknown pane id is refused.
++ * The layout tree splits that pane's leaf in place too, so mixed directions
++ * never move unrelated panes. An unknown pane id is refused.
+  */
+ export function splitPane(
+   state: PaneState,
+@@ -101,6 +166,16 @@ export function splitPane(
+       ...state.panes.slice(index + 1),
+     ],
+     activeId: pane.id,
++    tree: state.tree
++      ? insertSplit(state.tree, paneId, pane.id, dir)
++      : {
++          kind: "split",
++          dir,
++          children: [
++            { kind: "leaf", paneId },
++            { kind: "leaf", paneId: pane.id },
++          ],
++        },
+   };
+ }
+ 
+@@ -114,9 +189,15 @@ export function closePane(state: PaneState, paneId: string): PaneState {
+   const index = state.panes.findIndex((pane) => pane.id === paneId);
+   if (index === -1 || state.panes.length === 1) return state;
+   const panes = state.panes.filter((pane) => pane.id !== paneId);
+-  if (state.activeId !== paneId) return { ...state, panes };
+-  return {
++  const tree = state.tree ? removeLeaf(state.tree, paneId) : state.tree;
++  const next: PaneState = {
+     panes,
++    activeId: state.activeId,
++    ...(tree ? { tree } : {}),
++  };
++  if (state.activeId !== paneId) return next;
++  return {
++    ...next,
+     activeId: panes[Math.min(index, panes.length - 1)].id,
+   };
+ }
+@@ -146,7 +227,7 @@ export function paneReducer(state: PaneState, action: PaneAction): PaneState {
+   }
+ }
+ 
+-/** Nested rows/columns for rendering the flat pane list. */
++/** Nested rows/columns for rendering the pane list. */
+ export type PaneLayoutNode =
+   | { kind: "leaf"; pane: Pane }
+   | {
+@@ -155,11 +236,37 @@ export type PaneLayoutNode =
+       children: [PaneLayoutNode, PaneLayoutNode];
+     };
+ 
++function layoutFromTree(
++  tree: PaneSplitTree,
++  byId: Map<string, Pane>,
++): PaneLayoutNode {
++  if (tree.kind === "leaf") {
++    const pane = byId.get(tree.paneId);
++    return {
++      kind: "leaf",
++      pane: pane ?? { id: tree.paneId, path: null },
++    };
++  }
++  return {
++    kind: "split",
++    dir: tree.dir,
++    children: [
++      layoutFromTree(tree.children[0], byId),
++      layoutFromTree(tree.children[1], byId),
++    ],
++  };
++}
++
+ /**
+- * Interpret the pane list as nested splits: each pane sits relative to the
+- * pane before it, and alternating directions nest (right-associatively).
++ * Render layout for the pane state. When the split tree is present it is the
++ * single source of truth (in-place, mixed directions included); states built
++ * without one fall back to the `dir` spine (each pane relative to the pane
++ * before it, nested right-associatively).
+  */
+-export function paneLayout(panes: readonly Pane[]): PaneLayoutNode | null {
++export function paneLayout(state: PaneState): PaneLayoutNode | null {
++  const byId = new Map(state.panes.map((pane) => [pane.id, pane]));
++  if (state.tree) return layoutFromTree(state.tree, byId);
++  const panes = state.panes;
+   if (panes.length === 0) return null;
+   let node: PaneLayoutNode = {
+     kind: "leaf",
+diff --git a/tests/note-embeds.test.tsx b/tests/note-embeds.test.tsx
+index 0feb94f..4d966fc 100644
+--- a/tests/note-embeds.test.tsx
++++ b/tests/note-embeds.test.tsx
+@@ -61,6 +61,7 @@ const NOTES = [
+   "S.md",
+   "T.md",
+   "No&pe.md",
++  "H^blk.md",
+ ];
+ 
+ /**
+@@ -81,6 +82,7 @@ const FILES: Record<string, string> = {
+   "S.md": "```\n# Secret\n```\n\nTitle\n=====\n\nSetext body\n",
+   "T.md": "T intro\n\n![[S#Secret]]\n\n![[S#Title]]\n",
+   "No&pe.md": "ampersand body\n",
++  "H^blk.md": "caret body\n",
+ };
+ 
+ const resolveNotePath = (target: string, context: { currentPath?: string }) =>
+@@ -363,6 +365,85 @@ describe("note embeds (![[...]])", () => {
+     });
+   });
+ 
++  test("encoded alias/block-ID shapes stay deferred (checks run on decoded text)", async () => {
++    // Both targets RESOLVE (B.md, H^blk.md exist) — only the deferred-shape
++    // check keeps them inert, and it must see `&#124;` → `|` and `&#94;` → `^`.
++    render(
++      <NotePreview
++        content={"![[B&#124;alias]]\n\n![[H&#94;blk]]"}
++        currentPath="A.md"
++        onOpenNote={() => {}}
++        resolveNotePath={resolveNotePath}
++        embed={{ depth: 0, maxDepth: 2, onOpenNote: () => {} }}
++      />,
++    );
++    const chips = await screen.findAllByTestId("embed-chip");
++    expect(chips).toHaveLength(2);
++    expect(document.querySelectorAll('[data-testid="note-embed"]')).toHaveLength(0);
++    // Display stays the raw source spelling.
++    expect(chips[0].textContent).toBe("embed: B&#124;alias");
++    expect(chips[1].textContent).toBe("embed: H&#94;blk");
++  });
++
++  test("CM widget defers encoded shapes and keeps raw display, exactly like the preview", async () => {
++    const parent = document.createElement("div");
++    document.body.appendChild(parent);
++    let view!: EditorView;
++    await act(async () => {
++      view = new EditorView({
++        state: EditorState.create({
++          // The embed sits on line 2: the widget stands down on the cursor's
++          // line (line 1), so the single-line-doc trap does not apply.
++          doc: "intro\n![[H&#94;blk]]\n",
++          extensions: [
++            noteDecorations,
++            noteDecorationContext.of({
++              linkSettings: settings,
++              notes: NOTES,
++              currentPath: "A.md",
++              onOpenNote: vi.fn(),
++            }),
++          ],
++        }),
++        parent,
++      });
++    });
++    try {
++      const chip = await screen.findByTestId("embed-chip");
++      expect(view.contentDOM.contains(chip)).toBe(true);
++      expect(chip.textContent).toBe("embed: H&#94;blk");
++      expect(
++        view.contentDOM.querySelector('[data-testid="note-embed"]'),
++      ).toBeNull();
++    } finally {
++      view.destroy();
++      parent.remove();
++    }
++  });
++
++  test("mixed spellings display exactly: recognized references raw, unrecognized verbatim", async () => {
++    const { container } = render(
++      <NotePreview
++        content={"![[No&amp;pe]] &bogus;\n\n![[No&Afr;pe]]"}
++        currentPath="A.md"
++        onOpenNote={() => {}}
++        resolveNotePath={() => null}
++        embed={{ depth: 0, maxDepth: 2, onOpenNote: () => {} }}
++      />,
++    );
++    const chips = await screen.findAllByTestId("embed-chip");
++    // A trailing unrecognized reference in the same text node must not leak
++    // into the embed's spelling, nor push it to the decoded fallback. (Root
++    // block siblings render with `\n` separators; strip those — they are
++    // renderer-internal, not content.)
++    expect(chips[0].textContent).toBe("embed: No&amp;pe");
++    expect(container.textContent?.replace(/\n/g, "")).toContain(
++      "No&amp;pe &bogus;",
++    );
++    // Named references are not all single-BMP: `&Afr;` is astral.
++    expect(chips[1].textContent).toBe("embed: No&Afr;pe");
++  });
++
+   test("embed cards lift out of paragraphs: valid nesting, no React warnings", async () => {
+     const consoleError = vi
+       .spyOn(console, "error")
+diff --git a/tests/notes-panes.test.tsx b/tests/notes-panes.test.tsx
+index 74b5b0c..62ecd9f 100644
+--- a/tests/notes-panes.test.tsx
++++ b/tests/notes-panes.test.tsx
+@@ -12,6 +12,7 @@
+  */
+ import React from "react";
+ import {
++  act,
+   cleanup,
+   fireEvent,
+   render,
+@@ -19,6 +20,8 @@ import {
+   waitFor,
+   within,
+ } from "@testing-library/react";
++import { EditorView } from "@codemirror/view";
++import { undo } from "@codemirror/commands";
+ import userEvent from "@testing-library/user-event";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { XWorkspace } from "../src/components/XWorkspace";
+@@ -27,14 +30,17 @@ import {
+   closePane,
+   initialPaneState,
+   openInActive,
++  paneLayout,
+   setActive,
+   splitPane,
+-  type PaneState,
++  type PaneLayoutNode,
+ } from "../src/components/notes/paneState";
+ 
+ const h = vi.hoisted(() => ({
+   noteCalls: [] as string[],
+   backlinksCalls: [] as string[],
++  fileCalls: [] as [string, string][],
++  fileContents: {} as Record<string, string>,
+   contents: {
+     "Alpha.md": "# Alpha\n\nFrom Alpha.\n",
+     "Beta.md": "# Beta\n\nFrom Beta.\n",
+@@ -58,7 +64,24 @@ vi.mock("../src/api", () => ({
+         kind: "file" as const,
+       })),
+     trashList: async () => [],
+-    filesPage: async () => ({ files: [], nextCursor: null, warnings: [] }),
++    filesPage: async (workspaceId: string) => ({
++      // The selected foreign workspace ("ws-2") is browsed through its own
++      // file listing, not the canonical note entries.
++      files:
++        workspaceId === "ws-2"
++          ? [
++              {
++                path: "Alpha.md",
++                kind: "text" as const,
++                size: 20,
++                mediaType: "text/markdown",
++                revision: "rev-Alpha.md",
++              },
++            ]
++          : [],
++      nextCursor: null,
++      warnings: [],
++    }),
+     noteMetadata: async (path: string) => ({
+       path,
+       kind: "text" as const,
+@@ -86,6 +109,44 @@ vi.mock("../src/api", () => ({
+       h.backlinksCalls.push(path);
+       return { linked: [], unlinked: [] };
+     },
++    fileMetadata: async (path: string) => ({
++      path,
++      kind: "text" as const,
++      size: 20,
++      mediaType: "text/markdown",
++      revision: `rev-${path}`,
++      revisionDeferred: false,
++    }),
++    fileBounded: async (workspaceId: string, path: string) => {
++      h.fileCalls.push([workspaceId, path]);
++      return {
++        file: {
++          path,
++          kind: "text" as const,
++          size: 20,
++          mediaType: "text/markdown",
++          revision: `rev-${path}`,
++        },
++        bytes: new TextEncoder().encode(
++          h.fileContents[path] ?? h.contents[path] ?? `# ${path}\n`,
++        ),
++      };
++    },
++    file: async (workspaceId: string, path: string) => {
++      h.fileCalls.push([workspaceId, path]);
++      return {
++        file: {
++          path,
++          kind: "text" as const,
++          size: 20,
++          mediaType: "text/markdown",
++          revision: `rev-${path}`,
++        },
++        bytes: new TextEncoder().encode(
++          h.fileContents[path] ?? h.contents[path] ?? `# ${path}\n`,
++        ),
++      };
++    },
+   },
+ }));
+ 
+@@ -114,6 +175,8 @@ function openSplitMenu() {
+ beforeEach(() => {
+   h.noteCalls.length = 0;
+   h.backlinksCalls.length = 0;
++  h.fileCalls.length = 0;
++  h.fileContents = {};
+ });
+ 
+ afterEach(() => {
+@@ -203,6 +266,66 @@ describe("pane reducer", () => {
+     expect(setActive(two, "missing")).toBe(two);
+     expect(setActive(two, two.activeId)).toBe(two);
+   });
++
++  it("splitPane copies the SPLIT SOURCE pane's path (the context-menu target)", () => {
++    const one = openInActive(initialPaneState(), "Alpha.md");
++    const two = splitPane(one, one.activeId, "right");
++    // The active pane (the split copy) now shows Beta.
++    const opened = openInActive(two, "Beta.md");
++    expect(opened.panes[1].path).toBe("Beta.md");
++
++    // Splitting the BACKGROUND pane copies that pane's note — the source of
++    // the split, not the active pane's. This is the documented contract.
++    const three = splitPane(opened, opened.panes[0].id, "down");
++    expect(three.activeId).toBe(three.panes[1].id);
++    expect(three.panes[1].path).toBe("Alpha.md");
++    expect(three.panes[2].path).toBe("Beta.md");
++  });
++
++  it("mixed-direction splits stay in place (the layout tree is authoritative)", () => {
++    const one = openInActive(initialPaneState(), "Alpha.md");
++    const two = splitPane(one, one.activeId, "right"); // right(A, B)
++    // Split A (the first pane) down: B must stay right of A with C below A —
++    // never down(A, right(C, B)).
++    const three = splitPane(two, two.panes[0].id, "down"); // [A, C, B]
++    expect(three.panes.map((pane) => pane.id)).toEqual([
++      one.activeId,
++      three.activeId,
++      two.panes[1].id,
++    ]);
++
++    const layout = paneLayout(three);
++    expect(layout?.kind).toBe("split");
++    const root = layout as Extract<PaneLayoutNode, { kind: "split" }>;
++    expect(root.dir).toBe("right");
++    // B stays in the right cell.
++    expect(root.children[1]).toEqual({
++      kind: "leaf",
++      pane: expect.objectContaining({ id: two.panes[1].id }),
++    });
++    // C lands below A in the left cell.
++    const left = root.children[0] as Extract<PaneLayoutNode, { kind: "split" }>;
++    expect(left.kind).toBe("split");
++    expect(left.dir).toBe("down");
++    expect(left.children[0]).toEqual({
++      kind: "leaf",
++      pane: expect.objectContaining({ id: one.activeId }),
++    });
++    expect(left.children[1]).toEqual({
++      kind: "leaf",
++      pane: expect.objectContaining({ id: three.activeId }),
++    });
++
++    // Closing the inner pane collapses the split back around its sibling.
++    const closed = closePane(three, three.activeId);
++    const collapsed = paneLayout(closed) as Extract<
++      PaneLayoutNode,
++      { kind: "split" }
++    >;
++    expect(collapsed.dir).toBe("right");
++    expect(collapsed.children[0].kind).toBe("leaf");
++    expect(collapsed.children[1].kind).toBe("leaf");
++  });
+ });
+ 
+ describe("TabBar", () => {
+@@ -233,11 +356,15 @@ describe("TabBar", () => {
+ 
+     // The tab context menu splits the pane in the chosen direction.
+     fireEvent.contextMenu(tab);
+-    await user.click(await screen.findByRole("menuitem", { name: "Split right" }));
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
+     expect(onSplit).toHaveBeenCalledWith("right");
+ 
+     fireEvent.contextMenu(tab);
+-    await user.click(await screen.findByRole("menuitem", { name: "Split down" }));
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split down" }),
++    );
+     expect(onSplit).toHaveBeenCalledWith("down");
+     expect(screen.queryByRole("menu")).toBeNull();
+   });
+@@ -269,8 +396,11 @@ describe("pane tree wiring", () => {
+     await openNote(user, "Alpha.md");
+ 
+     expect(screen.queryByRole("tablist")).toBeNull();
+-    expect(document.querySelector(".pane-tree")).toBeNull();
+-    expect(document.querySelector(".pane-leaf")).toBeNull();
++    expect(document.querySelector(".pane-split")).toBeNull();
++    // The pane's editor is mounted from the start (its instance and undo
++    // history survive later splits and focus moves); only the split chrome
++    // waits for the split.
++    expect(document.querySelectorAll("[data-pane-id]")).toHaveLength(1);
+   });
+ 
+   it("splitting right copies the active note and focuses the new pane", async () => {
+@@ -279,9 +409,13 @@ describe("pane tree wiring", () => {
+     await openNote(user, "Alpha.md");
+ 
+     openSplitMenu();
+-    await user.click(await screen.findByRole("menuitem", { name: "Split right" }));
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
+ 
+-    expect(document.querySelector('.pane-split[data-dir="right"]')).toBeTruthy();
++    expect(
++      document.querySelector('.pane-split[data-dir="right"]'),
++    ).toBeTruthy();
+     const tabs = screen.getAllByRole("tab", { name: "Alpha.md" });
+     expect(tabs).toHaveLength(2);
+     // The new pane comes after the split source and is focused.
+@@ -306,7 +440,9 @@ describe("pane tree wiring", () => {
+     await openNote(user, "Alpha.md");
+ 
+     openSplitMenu();
+-    await user.click(await screen.findByRole("menuitem", { name: "Split down" }));
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split down" }),
++    );
+ 
+     expect(document.querySelector('.pane-split[data-dir="down"]')).toBeTruthy();
+     expect(screen.getAllByRole("tab")).toHaveLength(2);
+@@ -317,7 +453,9 @@ describe("pane tree wiring", () => {
+     render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
+     await openNote(user, "Alpha.md");
+     openSplitMenu();
+-    await user.click(await screen.findByRole("menuitem", { name: "Split right" }));
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
+ 
+     await user.click(await screen.findByRole("button", { name: "Beta.md" }));
+     await within(paneEl("pane-2")).findByRole("heading", { name: "Beta.md" });
+@@ -331,7 +469,9 @@ describe("pane tree wiring", () => {
+     render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
+     await openNote(user, "Alpha.md");
+     openSplitMenu();
+-    await user.click(await screen.findByRole("menuitem", { name: "Split right" }));
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
+     await user.click(await screen.findByRole("button", { name: "Beta.md" }));
+     await within(paneEl("pane-2")).findByRole("heading", { name: "Beta.md" });
+     await waitFor(() =>
+@@ -355,14 +495,152 @@ describe("pane tree wiring", () => {
+     render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
+     await openNote(user, "Alpha.md");
+     openSplitMenu();
+-    await user.click(await screen.findByRole("menuitem", { name: "Split right" }));
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
+ 
+     await user.click(
+       within(paneEl("pane-2")).getByRole("button", { name: "Close Alpha.md" }),
+     );
+ 
+-    expect(document.querySelector("[data-pane-id]")).toBeNull();
++    expect(document.querySelectorAll("[data-pane-id]")).toHaveLength(1);
+     expect(screen.queryByRole("tablist")).toBeNull();
+     expect(screen.getByRole("heading", { name: "Alpha.md" })).toBeTruthy();
+   });
++
++  it("keeps each pane's editor instance and undo history across focus moves", async () => {
++    const user = userEvent.setup();
++    render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
++    await openNote(user, "Alpha.md");
++    openSplitMenu();
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
++    // Give the focused pane a different document than its neighbor.
++    await user.click(await screen.findByRole("button", { name: "Beta.md" }));
++    await within(paneEl("pane-2")).findByRole("heading", { name: "Beta.md" });
++
++    const editor = within(paneEl("pane-2")).getByLabelText("Markdown editor");
++    const view = EditorView.findFromDOM(editor as HTMLElement) as EditorView;
++    expect(view).toBeTruthy();
++    act(() => {
++      view.dispatch({
++        changes: { from: view.state.doc.length, insert: " Edited" },
++        selection: { anchor: view.state.doc.length + " Edited".length },
++      });
++    });
++    expect(view.state.doc.toString()).toContain(" Edited");
++
++    // Focus away and back: the pane's editor instance survives the moves.
++    await user.click(screen.getAllByRole("tab", { name: "Alpha.md" })[0]);
++    await within(paneEl("pane-1")).findByRole("group", {
++      name: "Note mode",
++    });
++    await user.click(screen.getAllByRole("tab", { name: "Beta.md" })[0]);
++    await within(paneEl("pane-2")).findByRole("group", { name: "Note mode" });
++
++    const again = within(paneEl("pane-2")).getByLabelText("Markdown editor");
++    expect(EditorView.findFromDOM(again as HTMLElement)).toBe(view);
++    expect((again as HTMLElement).textContent).toContain(" Edited");
++
++    // Its undo history still works after coming back.
++    act(() => {
++      undo(view);
++    });
++    expect(view.state.doc.toString()).toBe(h.contents["Beta.md"]);
++  });
++
++  it("focusing an empty pane shows no document from other panes", async () => {
++    const user = userEvent.setup();
++    render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
++    // Split the empty workspace: both panes start empty.
++    openSplitMenu();
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
++    await user.click(await screen.findByRole("button", { name: "Beta.md" }));
++    await within(paneEl("pane-2")).findByRole("heading", { name: "Beta.md" });
++
++    // Focus the empty pane: the empty state shows, never Beta's document.
++    await user.click(screen.getAllByRole("tab", { name: "Empty" })[0]);
++    await waitFor(() => {
++      expect(
++        within(paneEl("pane-1")).queryByRole("heading", { name: "Beta.md" }),
++      ).toBeNull();
++    });
++    expect(
++      within(paneEl("pane-1")).queryByLabelText("Markdown editor"),
++    ).toBeNull();
++    expect(within(paneEl("pane-1")).queryByRole("textbox")).toBeNull();
++    // The other pane keeps its document.
++    expect(
++      within(paneEl("pane-2")).getByRole("heading", { name: "Beta.md" }),
++    ).toBeTruthy();
++  });
++
++  it("a foreign-workspace path in a background pane reads scoped, never canonical", async () => {
++    h.fileContents["Alpha.md"] = "Scoped Alpha body";
++    const user = userEvent.setup();
++    render(
++      <XWorkspace
++        reportDirty={() => {}}
++        requestedPath={null}
++        selectedWorkspaceId="ws-2"
++      />,
++    );
++    // Open the foreign workspace's Alpha.md: it lands through the
++    // workspace-scoped file route, not the canonical note API.
++    await openNote(user, "Alpha.md");
++    expect(h.noteCalls).not.toContain("Alpha.md");
++
++    openSplitMenu();
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
++
++    // The background pane shows the scoped bytes and drafts under the
++    // workspace-scoped key — never a canonical read of another workspace.
++    const editor = await within(paneEl("pane-1")).findByRole("textbox", {
++      name: "Text file editor",
++    });
++    expect((editor as HTMLTextAreaElement).value).toBe("Scoped Alpha body");
++    expect(h.noteCalls).not.toContain("Alpha.md");
++    expect(
++      h.fileCalls.filter(([ws, path]) => ws === "ws-2" && path === "Alpha.md")
++        .length,
++    ).toBeGreaterThan(0);
++  });
++
++  it("right-clicking a tab opens exactly one split menu", async () => {
++    const user = userEvent.setup();
++    render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
++    await openNote(user, "Alpha.md");
++    openSplitMenu();
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
++
++    fireEvent.contextMenu(screen.getAllByRole("tab", { name: "Alpha.md" })[0]);
++    expect(await screen.findAllByRole("menu")).toHaveLength(1);
++    fireEvent.keyDown(window, { key: "Escape" });
++    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
++  });
++
++  it("the split menu never intercepts the document's context menu", async () => {
++    const user = userEvent.setup();
++    render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
++    await openNote(user, "Alpha.md");
++    await user.click(screen.getByRole("button", { name: "Preview" }));
++
++    // Right-clicking rendered document content keeps the native menu.
++    const paragraph = document.querySelector(".note-preview p") as HTMLElement;
++    expect(paragraph).toBeTruthy();
++    fireEvent.contextMenu(paragraph);
++    expect(screen.queryByRole("menu")).toBeNull();
++
++    // Pane chrome still opens the split menu.
++    const heading = document.querySelector(".editor-heading") as HTMLElement;
++    fireEvent.contextMenu(heading);
++    expect(await screen.findByRole("menu")).toBeTruthy();
++  });
+ });

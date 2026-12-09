@@ -1,0 +1,537 @@
+diff --git a/server/links.ts b/server/links.ts
+index 819d817..d90a879 100644
+--- a/server/links.ts
++++ b/server/links.ts
+@@ -509,7 +509,10 @@ function collectDefinitions(root: MdNode): Map<string, string> {
+       node.identifier &&
+       typeof node.url === "string"
+     ) {
+-      defs.set(normalizeIdentifier(node.identifier), node.url);
++      // CommonMark: the first matching definition takes precedence — the
++      // reader renders the first href and ignores later duplicates.
++      const key = normalizeIdentifier(node.identifier);
++      if (!defs.has(key)) defs.set(key, node.url);
+     }
+     for (const child of node.children ?? []) walk(child);
+   };
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 1629c95..95e1939 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -2760,6 +2760,8 @@ export function XWorkspace({
+           <>
+             {!historyOpen && (
+               <PageIdentity
++                key={note.path}
++                noteKey={note.path}
+                 value={draft}
+                 onChange={(next) => {
+                   setDraft(next);
+diff --git a/src/components/notes/PageIdentity.tsx b/src/components/notes/PageIdentity.tsx
+index b4f3bbc..ce7a02a 100644
+--- a/src/components/notes/PageIdentity.tsx
++++ b/src/components/notes/PageIdentity.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from "react";
++import { useLayoutEffect, useState } from "react";
+ import { parseIdentity, updateIdentity } from "./pageIdentity";
+ 
+ /**
+@@ -64,7 +64,7 @@ const CSS = `
+   position: absolute; top: 100%; left: 0; z-index: 20;
+   background: var(--raised); border: 1px solid var(--border); border-radius: 10px;
+   padding: 8px; display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px;
+-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); max-width: 280px;
++  max-width: 280px;
+ }
+ .page-identity-picker button {
+   font-size: 18px; line-height: 1; padding: 6px; border-radius: 6px;
+@@ -96,6 +96,7 @@ export default function PageIdentity({
+   value,
+   onChange,
+   resolveCover,
++  noteKey,
+   disabled = false,
+ }: {
+   /** Full note content (draft included); identity is read from its frontmatter. */
+@@ -104,12 +105,22 @@ export default function PageIdentity({
+   onChange: (next: string) => void;
+   /** Turn a vault-relative cover path into a display URL, or null if unknown. */
+   resolveCover?: (source: string) => string | null;
++  /** Stable note identity; transient edit state resets when it changes. */
++  noteKey?: string;
+   disabled?: boolean;
+ }) {
+   const identity = parseIdentity(value);
+   const [pickerOpen, setPickerOpen] = useState(false);
+   const [coverFormOpen, setCoverFormOpen] = useState(false);
+   const [coverDraft, setCoverDraft] = useState("");
++  // A note switch must never carry a pending cover edit (or picker) into the
++  // new note, where submission would write it through the new value/onChange.
++  // Layout timing closes the window before paint.
++  useLayoutEffect(() => {
++    setPickerOpen(false);
++    setCoverFormOpen(false);
++    setCoverDraft("");
++  }, [noteKey]);
+ 
+   const cover = identity.cover;
+   const coverSrc = cover
+diff --git a/src/components/notes/decorations.ts b/src/components/notes/decorations.ts
+index 6855dd2..5b9ea39 100644
+--- a/src/components/notes/decorations.ts
++++ b/src/components/notes/decorations.ts
+@@ -123,6 +123,69 @@ function isEscaped(text: string, index: number): boolean {
+   return backslashes % 2 === 1;
+ }
+ 
++/** Index after the `]` matching the `[` at `open`, or -1 (bracket-balanced). */
++function matchBracket(text: string, open: number): number {
++  let depth = 0;
++  for (let i = open; i < text.length; i++) {
++    const c = text[i];
++    if (c === "\\") i += 1;
++    else if (c === "[") depth += 1;
++    else if (c === "]") {
++      depth -= 1;
++      if (depth === 0) return i + 1;
++    }
++  }
++  return -1;
++}
++
++/** Index after the `)` matching the `(` at `open`, or -1 (paren-balanced). */
++function matchParen(text: string, open: number): number {
++  let depth = 0;
++  for (let i = open; i < text.length; i++) {
++    const c = text[i];
++    if (c === "\\") i += 1;
++    else if (c === "(") depth += 1;
++    else if (c === ")") {
++      depth -= 1;
++      if (depth === 0) return i + 1;
++    }
++  }
++  return -1;
++}
++
++/**
++ * Spans of existing Markdown links — `[label](destination)` and
++ * `[label][ref]` with bracket-balanced labels. The lezer tree under-reports
++ * these (a label containing `[[wikilinks]]` yields no `Link` node at all),
++ * while the preview's micromark parser treats the whole construct as one link
++ * whose label is literal text. This scan mirrors the preview's recognition so
++ * link labels are never wikilink-decorated.
++ */
++function findMarkdownLinks(text: string): Span[] {
++  const spans: Span[] = [];
++  let i = 0;
++  while (i < text.length) {
++    const open = text.indexOf("[", i);
++    if (open === -1) break;
++    if (isEscaped(text, open)) {
++      i = open + 1;
++      continue;
++    }
++    const labelEnd = matchBracket(text, open);
++    if (labelEnd === -1) break;
++    let end = -1;
++    if (text[labelEnd] === "(") end = matchParen(text, labelEnd);
++    else if (text[labelEnd] === "[") end = matchBracket(text, labelEnd);
++    if (end !== -1) {
++      spans.push({ from: open, to: end });
++      i = end;
++    } else {
++      i = open + 1;
++    }
++  }
++  return spans;
++}
++
+ /**
+  * Scan raw text for `[[target#heading|alias]]` spans. Code, HTML and URL
+  * spans are excluded so fenced/inline code and link URLs stay literal.
+@@ -216,18 +279,35 @@ export function buildDecorations(
+ 
+   const tree = noteParser.parse(text);
+ 
+-  // Pass 1: literal spans (code/HTML) and URL spans, where wikilink-looking
+-  // text must stay untouched.
+-  const literals: Span[] = [];
++  // Pass 1: spans where wikilink-looking text must stay untouched — code,
++  // HTML and URL text, plus existing Markdown links and images. The preview's
++  // tree walk never rewrites text inside a link either (`NotePreview.tsx`
++  // `walkTree` passes `insideLink`), so `[see [[Alpha]]](url)` keeps its
++  // label literal. Bare `[text]` shortcut nodes have no URL/Ref child — that
++  // includes the artifact lezer builds inside `[[wikilinks]]`, which must
++  // stay scannable.
++  const excluded: Span[] = [];
+   tree.iterate({
+     enter(node) {
+       if (LITERAL_NODES.has(node.name) || node.name === "URL") {
+-        literals.push({ from: node.from, to: node.to });
++        excluded.push({ from: node.from, to: node.to });
++      } else if (node.name === "Image") {
++        excluded.push({ from: node.from, to: node.to });
++      } else if (node.name === "Link") {
++        const inner = node.node;
++        if (inner.getChild("URL") || inner.getChild("Ref")) {
++          excluded.push({ from: node.from, to: node.to });
++        }
+       }
+     },
+   });
+ 
+-  const wikilinks = findWikiLinks(text, literals);
++  const wikilinks = findWikiLinks(text, [
++    ...excluded,
++    // Existing Markdown links (bracket-balanced labels) — the preview keeps
++    // their labels literal.
++    ...findMarkdownLinks(text),
++  ]);
+   const insideWikilink = (span: Span): boolean =>
+     wikilinks.some((w) => span.from >= w.from && span.to <= w.to);
+ 
+@@ -306,6 +386,21 @@ export function buildDecorations(
+         return;
+       }
+ 
++      if (node.name === "LinkMark") {
++        // Brackets of a bare `[text]` shortcut node are literal text: lezer
++        // fabricates those nodes inside `[[wikilinks]]` and link labels
++        // alike, and the preview renders them literally (no URL/Ref → no
++        // link). Real links keep their marks dimmed.
++        const parent = node.node.parent;
++        const bare =
++          parent !== null &&
++          parent.name === "Link" &&
++          parent.getChild("URL") === null &&
++          parent.getChild("Ref") === null;
++        if (!bare) addSyntax(span);
++        return;
++      }
++
+       if (MARK_NODES.has(node.name) || node.name === "URL") addSyntax(span);
+     },
+   });
+@@ -325,11 +420,16 @@ export type NoteDecorationConfig = {
+   currentPath?: string;
+ };
+ 
++const DEFAULT_NOTE_DECORATION_CONFIG: NoteDecorationConfig = {
++  linkSettings: null,
++  notes: [],
++};
++
+ export const noteDecorationContext = Facet.define<
+   NoteDecorationConfig,
+   NoteDecorationConfig
+ >({
+-  combine: (values) => values[0] ?? { linkSettings: null, notes: [] },
++  combine: (values) => values[0] ?? DEFAULT_NOTE_DECORATION_CONFIG,
+ });
+ 
+ class NoteDecorationPlugin {
+@@ -340,8 +440,19 @@ class NoteDecorationPlugin {
+   }
+ 
+   update(update: ViewUpdate): void {
+-    // Syntax dimming follows the cursor line, so selection changes rebuild too.
+-    if (update.docChanged || update.selectionSet || update.viewportChanged) {
++    // Syntax dimming follows the cursor line, so selection changes rebuild
++    // too; a compartment reconfiguration of `noteDecorationContext` changes
++    // the facet value (fresh object per configuration) without touching the
++    // document, so compare the values explicitly or the decorations go stale.
++    const contextChanged =
++      update.startState.facet(noteDecorationContext) !==
++      update.state.facet(noteDecorationContext);
++    if (
++      update.docChanged ||
++      update.selectionSet ||
++      update.viewportChanged ||
++      contextChanged
++    ) {
+       this.decorations = this.build(update.view);
+     }
+   }
+diff --git a/src/components/notes/pageIdentity.ts b/src/components/notes/pageIdentity.ts
+index 62553b4..f194c77 100644
+--- a/src/components/notes/pageIdentity.ts
++++ b/src/components/notes/pageIdentity.ts
+@@ -79,18 +79,35 @@ function closingLineStart(content: string, end: number): number {
+   return pos;
+ }
+ 
+-/** Value of one flat key inside the frontmatter range, quotes stripped. */
++/** Value of one top-level flat key inside the frontmatter, quotes decoded. */
+ function readKey(block: string, key: string): string | undefined {
+-  const match = block.match(
+-    new RegExp("^[ \\t]*" + key + "[ \\t]*:[ \\t]*(.*)$", "m"),
+-  );
++  // Top-level keys only: an indented `icon:` under e.g. `metadata:` is
++  // nested data belonging to another tool and is never page identity.
++  const match = block.match(new RegExp("^" + key + "[ \\t]*:[ \\t]*(.*)$", "m"));
+   if (!match) return undefined;
+-  let value = match[1].trim();
+-  const quoted = /^(['"])(.*)\1$/.exec(value);
+-  if (quoted) value = quoted[2];
++  const value = decodeScalar(match[1]);
+   return value === "" ? undefined : value;
+ }
+ 
++/**
++ * Decode a supported quoted scalar symmetrically with `formatValue`:
++ * YAML double-quoted (JSON-compatible escapes) and single-quoted (`''`).
++ */
++function decodeScalar(raw: string): string {
++  const value = raw.trim();
++  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
++    try {
++      return JSON.parse(value) as string;
++    } catch {
++      return value.slice(1, -1);
++    }
++  }
++  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
++    return value.slice(1, -1).replace(/''/g, "'");
++  }
++  return value;
++}
++
+ export function parseIdentity(content: string): NoteIdentity {
+   const end = frontmatterEnd(content);
+   if (end === null) return { bodyStart: 0 };
+@@ -117,12 +134,21 @@ function normalizeValue(
+   return trimmed === "" ? null : trimmed;
+ }
+ 
+-/** Quote a value only when a plain scalar would be ambiguous or truncated. */
++/**
++ * Quote a value whenever a plain YAML scalar would be ambiguous, invalid or
++ * truncated: indicators at the start (`[cover].png` would parse as a flow
++ * sequence), `: ` / ` #` inside, edge whitespace, or bare scalars that YAML
++ * would type as something other than a string. JSON.stringify produces a
++ * YAML-compatible double-quoted scalar that `decodeScalar` round-trips.
++ */
+ function formatValue(value: string): string {
+-  if (/^\s|\s$|: | #|^[&*!?|>%@`'"-]/.test(value)) {
+-    return JSON.stringify(value);
+-  }
+-  return value;
++  const risky =
++    /^\s|\s$/.test(value) ||
++    /^[-?:,[\]{}#&*!|>'"%@`]/.test(value) ||
++    /: | #/.test(value) ||
++    /^(true|false|null|yes|no|on|off|~)$/i.test(value) ||
++    /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(value);
++  return risky ? JSON.stringify(value) : value;
+ }
+ 
+ function documentNewline(content: string): string {
+@@ -162,9 +188,8 @@ function applyKey(content: string, key: string, value: string | null): string {
+   }
+   const start = bomLength(content);
+   const block = content.slice(start, end);
+-  const line = new RegExp("^[ \\t]*" + key + "[ \\t]*:[ \\t]*.*$", "m").exec(
+-    block,
+-  );
++  // Top-level keys only: never touch an indented nested `icon:`/`cover:`.
++  const line = new RegExp("^" + key + "[ \\t]*:[ \\t]*.*$", "m").exec(block);
+   if (line) {
+     const lineStart = start + line.index;
+     const stop = lineEnd(content, lineStart);
+diff --git a/tests/backlinks-api.test.ts b/tests/backlinks-api.test.ts
+index 765f710..5b0f5de 100644
+--- a/tests/backlinks-api.test.ts
++++ b/tests/backlinks-api.test.ts
+@@ -299,6 +299,27 @@ test("resolves heading destinations, anchors and qualified suffixes per the read
+   });
+ });
+ 
++test("the first of duplicate reference definitions wins, like the reader", () => {
++  const files = [
++    { path: "Beta.md", content: "# Beta\n" },
++    { path: "Gamma.md", content: "# Gamma\n" },
++    {
++      path: "Note.md",
++      content: "See [label][b].\n\n[b]: Beta.md\n[b]: Gamma.md\n",
++    },
++  ];
++  const index = buildBacklinkIndex(files, SHORT);
++  // CommonMark: the first matching definition takes precedence, so the
++  // rendered link lands on Beta.md and Gamma.md gets no hit.
++  expect(index.get("Beta.md")?.linked).toEqual([
++    { source: "Note.md", line: 1, context: "See [label][b]." },
++  ]);
++  expect(index.get("Gamma.md")?.linked).toEqual([]);
++  // Definition lines are link machinery, never plain-text mentions.
++  expect(index.get("Beta.md")?.unlinked).toEqual([]);
++  expect(index.get("Gamma.md")?.unlinked).toEqual([]);
++});
++
+ test("note: destinations are exact paths, not format-dependent targets", () => {
+   const files = [
+     { path: "Beta.md", content: "# Beta\n" },
+diff --git a/tests/note-decorations.test.ts b/tests/note-decorations.test.ts
+index 004dfb2..7f03788 100644
+--- a/tests/note-decorations.test.ts
++++ b/tests/note-decorations.test.ts
+@@ -1,11 +1,11 @@
+ // @vitest-environment jsdom
+ import { createElement } from "react";
+-import { cleanup, render } from "@testing-library/react";
++import { cleanup, render, waitFor } from "@testing-library/react";
+ import { describe, expect, test } from "vitest";
+ import { Text } from "@codemirror/state";
+ import type { DecorationSet } from "@codemirror/view";
+ import type { WorkspaceLinkSettings } from "../shared/types";
+-import { resolveObsidianNotePath } from "../src/components/NotePreview";
++import { NotePreview, resolveObsidianNotePath } from "../src/components/NotePreview";
+ import NoteEditor from "../src/components/notes/NoteEditor";
+ import { buildDecorations } from "../src/components/notes/decorations";
+ 
+@@ -272,4 +272,73 @@ describe("NoteEditor — the ViewPlugin is mounted", () => {
+     expect(content.querySelector(".note-cm__syntax")).toBeTruthy();
+     cleanup();
+   });
++
++  test("a context-only reconfiguration repaints stale decorations", async () => {
++    const value = "See [[Alpha]] here.\n";
++    const { rerender } = render(
++      createElement(NoteEditor, { value, onChange: () => {} }),
++    );
++    const content = () =>
++      document.querySelector(".cm-content") as HTMLElement;
++    // Unknown settings + empty note list: the link stays inert.
++    expect(content().querySelector("[data-wikilink-path]")).toBeNull();
++    expect(
++      content().querySelector(".note-cm__wikilink--unresolved"),
++    ).toBeTruthy();
++    // The resolution context arrives through props only — the document text
++    // never changes, so a stale plugin would keep the link unresolved.
++    rerender(
++      createElement(NoteEditor, {
++        value,
++        onChange: () => {},
++        currentPath,
++        noteNames: ["Alpha.md"],
++        linkSettings: settings,
++      }),
++    );
++    await waitFor(() => {
++      expect(
++        content().querySelector(
++          '.note-cm__wikilink--resolved[data-wikilink-path="Alpha.md"]',
++        ),
++      ).toBeTruthy();
++    });
++    cleanup();
++  });
++});
++
++describe("wikilinks inside existing Markdown links stay literal (preview parity)", () => {
++  const fixture = "[see [[Alpha]]](https://example.com)";
++
++  test("NotePreview renders one external link with a literal [[Alpha]] label", () => {
++    const { container, unmount } = render(
++      createElement(NotePreview, {
++        content: fixture,
++        currentPath,
++        onOpenNote: () => {},
++        resolveNotePath: (target, ctx) =>
++          resolveObsidianNotePath(target, notes, ctx.currentPath, settings),
++      }),
++    );
++    const anchors = container.querySelectorAll("a");
++    expect(anchors).toHaveLength(1);
++    expect(anchors[0].textContent).toContain("[[Alpha]]");
++    expect(container.querySelector("[data-wikilink-path]")).toBeNull();
++    unmount();
++  });
++
++  test("buildDecorations builds no wikilink decoration for the link label", () => {
++    const marks = listDecorations(
++      buildDecorations(Text.of([fixture]), settings, { notes, currentPath }),
++    );
++    expect(
++      marks.filter((m) => m.classes.some((c) => c.includes("wikilink"))),
++    ).toHaveLength(0);
++    // The inner brackets of the label's literal text get no decoration at all.
++    const labelStart = fixture.indexOf("[[Alpha]]");
++    const labelEnd = labelStart + "[[Alpha]]".length;
++    expect(
++      marks.some((m) => m.from < labelEnd && m.to > labelStart),
++    ).toBe(false);
++  });
+ });
+diff --git a/tests/note-page-identity.test.tsx b/tests/note-page-identity.test.tsx
+index d2ca261..f2229d8 100644
+--- a/tests/note-page-identity.test.tsx
++++ b/tests/note-page-identity.test.tsx
+@@ -117,3 +117,66 @@ describe("PageIdentity", () => {
+     expect(img.getAttribute("src")).toBe("https://example.com/c.png");
+   });
+ });
++
++describe("frontmatter safety", () => {
++  test("nested metadata keys are never read as page identity", () => {
++    const doc =
++      "---\nmetadata:\n  icon: private\n  cover: secret.png\nicon: 📚\n---\nBody\n";
++    const identity = parseIdentity(doc);
++    expect(identity.icon).toBe("📚");
++    expect(identity.cover).toBeUndefined();
++  });
++
++  test("updateIdentity leaves nested keys byte-identical", () => {
++    const doc = "---\r\nmetadata:\r\n  icon: private\r\n---\r\nBody\r\n";
++    expect(updateIdentity(doc, { icon: "📚" })).toBe(
++      "---\r\nmetadata:\r\n  icon: private\r\nicon: 📚\r\n---\r\nBody\r\n",
++    );
++    // No top-level key to remove: the nested line must survive untouched.
++    expect(updateIdentity(doc, { icon: null })).toBe(doc);
++  });
++
++  test("a YAML-sensitive cover path is quoted and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "[cover].png" });
++    expect(out).toBe('---\ncover: "[cover].png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("[cover].png");
++  });
++
++  test("quotes and hash signs round-trip through the quoted scalar", () => {
++    const out = updateIdentity("Body\n", { cover: 'covers/a # "b".png' });
++    expect(out).toBe('---\ncover: "covers/a # \\"b\\".png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe('covers/a # "b".png');
++  });
++
++  test("single-quoted scalars decode on read", () => {
++    const doc = "---\ncover: 'a''s.png'\n---\nBody\n";
++    expect(parseIdentity(doc).cover).toBe("a's.png");
++  });
++});
++
++describe("PageIdentity note switching", () => {
++  test("switching notes clears pending cover form state", async () => {
++    const onChangeA = vi.fn();
++    const onChangeB = vi.fn();
++    const { rerender } = render(
++      <PageIdentity noteKey="note-a" value={"A body\n"} onChange={onChangeA} />,
++    );
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /add cover/i }));
++    await user.type(
++      screen.getByLabelText(/cover path or url/i),
++      "from-a.png",
++    );
++    rerender(
++      <PageIdentity
++        noteKey="note-b"
++        value={"---\nicon: 📚\n---\nB body\n"}
++        onChange={onChangeB}
++      />,
++    );
++    // The pending form from note A is gone, so it can never submit into note B.
++    expect(screen.queryByLabelText(/cover path or url/i)).toBeNull();
++    expect(onChangeA).not.toHaveBeenCalled();
++    expect(onChangeB).not.toHaveBeenCalled();
++  });
++});

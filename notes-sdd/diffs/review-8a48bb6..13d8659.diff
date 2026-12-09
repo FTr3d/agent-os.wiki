@@ -1,0 +1,132 @@
+diff --git a/server/links.ts b/server/links.ts
+index 819d817..d90a879 100644
+--- a/server/links.ts
++++ b/server/links.ts
+@@ -509,7 +509,10 @@ function collectDefinitions(root: MdNode): Map<string, string> {
+       node.identifier &&
+       typeof node.url === "string"
+     ) {
+-      defs.set(normalizeIdentifier(node.identifier), node.url);
++      // CommonMark: the first matching definition takes precedence — the
++      // reader renders the first href and ignores later duplicates.
++      const key = normalizeIdentifier(node.identifier);
++      if (!defs.has(key)) defs.set(key, node.url);
+     }
+     for (const child of node.children ?? []) walk(child);
+   };
+diff --git a/src/components/notes/pageIdentity.ts b/src/components/notes/pageIdentity.ts
+index f194c77..2921e24 100644
+--- a/src/components/notes/pageIdentity.ts
++++ b/src/components/notes/pageIdentity.ts
+@@ -137,15 +137,18 @@ function normalizeValue(
+ /**
+  * Quote a value whenever a plain YAML scalar would be ambiguous, invalid or
+  * truncated: indicators at the start (`[cover].png` would parse as a flow
+- * sequence), `: ` / ` #` inside, edge whitespace, or bare scalars that YAML
+- * would type as something other than a string. JSON.stringify produces a
+- * YAML-compatible double-quoted scalar that `decodeScalar` round-trips.
++ * sequence), a colon followed by whitespace (`notes: draft` splits into a
++ * nested pair) or ending the value (`https://example.com/a:` looks like a
++ * key), whitespace before `#` (comment), edge whitespace, or bare scalars
++ * that YAML would type as something other than a string. JSON.stringify
++ * produces a YAML-compatible double-quoted scalar that `decodeScalar`
++ * round-trips.
+  */
+ function formatValue(value: string): string {
+   const risky =
+     /^\s|\s$/.test(value) ||
+     /^[-?:,[\]{}#&*!|>'"%@`]/.test(value) ||
+-    /: | #/.test(value) ||
++    /:\s|:\s*$|\s#/.test(value) ||
+     /^(true|false|null|yes|no|on|off|~)$/i.test(value) ||
+     /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(value);
+   return risky ? JSON.stringify(value) : value;
+diff --git a/tests/backlinks-api.test.ts b/tests/backlinks-api.test.ts
+index 765f710..5b0f5de 100644
+--- a/tests/backlinks-api.test.ts
++++ b/tests/backlinks-api.test.ts
+@@ -299,6 +299,27 @@ test("resolves heading destinations, anchors and qualified suffixes per the read
+   });
+ });
+ 
++test("the first of duplicate reference definitions wins, like the reader", () => {
++  const files = [
++    { path: "Beta.md", content: "# Beta\n" },
++    { path: "Gamma.md", content: "# Gamma\n" },
++    {
++      path: "Note.md",
++      content: "See [label][b].\n\n[b]: Beta.md\n[b]: Gamma.md\n",
++    },
++  ];
++  const index = buildBacklinkIndex(files, SHORT);
++  // CommonMark: the first matching definition takes precedence, so the
++  // rendered link lands on Beta.md and Gamma.md gets no hit.
++  expect(index.get("Beta.md")?.linked).toEqual([
++    { source: "Note.md", line: 1, context: "See [label][b]." },
++  ]);
++  expect(index.get("Gamma.md")?.linked).toEqual([]);
++  // Definition lines are link machinery, never plain-text mentions.
++  expect(index.get("Beta.md")?.unlinked).toEqual([]);
++  expect(index.get("Gamma.md")?.unlinked).toEqual([]);
++});
++
+ test("note: destinations are exact paths, not format-dependent targets", () => {
+   const files = [
+     { path: "Beta.md", content: "# Beta\n" },
+diff --git a/tests/note-page-identity.test.tsx b/tests/note-page-identity.test.tsx
+index f2229d8..3eca236 100644
+--- a/tests/note-page-identity.test.tsx
++++ b/tests/note-page-identity.test.tsx
+@@ -3,6 +3,7 @@ import React from "react";
+ import { afterEach, describe, expect, test, vi } from "vitest";
+ import { cleanup, render, screen } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
++import { parse as parseYaml } from "yaml";
+ import {
+   parseIdentity,
+   updateIdentity,
+@@ -152,6 +153,44 @@ describe("frontmatter safety", () => {
+     const doc = "---\ncover: 'a''s.png'\n---\nBody\n";
+     expect(parseIdentity(doc).cover).toBe("a's.png");
+   });
++
++  test("a trailing colon is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", {
++      cover: "https://example.com/a:",
++    });
++    expect(out).toBe('---\ncover: "https://example.com/a:"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("https://example.com/a:");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("https://example.com/a:");
++  });
++
++  test("a colon followed by a tab is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "a:\tb.png" });
++    expect(out).toBe('---\ncover: "a:\\tb.png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("a:\tb.png");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("a:\tb.png");
++  });
++
++  test("a colon-space value is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "notes: draft" });
++    expect(out).toBe('---\ncover: "notes: draft"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("notes: draft");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("notes: draft");
++  });
+ });
+ 
+ describe("PageIdentity note switching", () => {

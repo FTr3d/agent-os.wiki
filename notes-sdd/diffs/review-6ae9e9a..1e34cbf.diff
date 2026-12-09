@@ -1,0 +1,3791 @@
+diff --git a/server/app.ts b/server/app.ts
+index d213799..eadb47e 100644
+--- a/server/app.ts
++++ b/server/app.ts
+@@ -11,7 +11,7 @@ import { Repositories } from "./repositories.js";
+ import { CloneJobs, type CloneJobsOptions } from "./clone-jobs.js";
+ import { handleHistoryRoute } from "./history-routes.js";
+ import { loadWorkspace, dailyPath } from "./workspace.js";
+-import { readLinkSettingsDetail } from "./links.js";
++import { readLinkSettingsDetail, buildBacklinkIndex } from "./links.js";
+ import { RecoveryPolicyError, RecoveryPolicyStore } from "./recovery-policy.js";
+ import { Policy } from "./policy.js";
+ import { WriteGate } from "./gate.js";
+@@ -30,7 +30,7 @@ import {
+   issueCookie,
+   verifyPassword,
+ } from "./auth.js";
+-import type { SourceId } from "../shared/types.js";
++import type { SourceId, WorkspaceLinkSettings } from "../shared/types.js";
+ import { SOURCE_IDS } from "../shared/types.js";
+ 
+ export type AppOptions = {
+@@ -785,6 +785,36 @@ export function createApp(root: string, options: AppOptions = {}) {
+       res.json(await store.metadata(req.query.path));
+       return;
+     }
++    if (req.path === "/backlinks" && req.method === "GET") {
++      const path = store.validate(req.query.path);
++      const detail = await readLinkSettingsDetail(workspace.root);
++      const settings: WorkspaceLinkSettings = {
++        workspaceId: workspace.id,
++        useMarkdownLinks: detail.settings.useMarkdownLinks,
++        newLinkFormat: detail.settings.newLinkFormat,
++        source: detail.source,
++        detail: detail.detail,
++      };
++      // Built per request from the same listing the note tree uses (same
++      // exclusions); vault sizes are small, so no cache until proven slow.
++      // Unreadable notes keep their path in the index (so a duplicate
++      // basename still makes a bare target ambiguous) with no content.
++      const files: { path: string; content: string | null }[] = [];
++      for (const entry of await store.list()) {
++        if (entry.kind !== "file") continue;
++        try {
++          files.push({
++            path: entry.path,
++            content: (await store.read(entry.path)).content,
++          });
++        } catch {
++          files.push({ path: entry.path, content: null });
++        }
++      }
++      const index = buildBacklinkIndex(files, settings);
++      res.json(index.get(path) ?? { linked: [], unlinked: [] });
++      return;
++    }
+     if (req.path === "/file" && req.method === "GET") {
+       const maxBytes = queryMaxBytes(req.query.maxBytes);
+       res.json(
+diff --git a/server/links.ts b/server/links.ts
+index 6ba321c..d90a879 100644
+--- a/server/links.ts
++++ b/server/links.ts
+@@ -1,5 +1,13 @@
+ import { promises as fs } from "node:fs";
+ import { join, posix } from "node:path";
++import { unified } from "unified";
++import remarkParse from "remark-parse";
++import remarkGfm from "remark-gfm";
++import type {
++  BacklinkHit,
++  BacklinksResult,
++  WorkspaceLinkSettings,
++} from "../shared/types.js";
+ 
+ export type LinkSettings = {
+   useMarkdownLinks: boolean;
+@@ -144,3 +152,612 @@ export function objectRef(kind: "session" | "task" | "run", id: string): string
+ }
+ 
+ export const OBJECT_REF = /\b(session|task|run):[A-Za-z0-9:_-]+/g;
++
++/* ------------------------------------------------------------------ *
++ * Obsidian link resolution (contract port)
++ * ------------------------------------------------------------------ */
++
++/**
++ * Behavior-identical port of `resolveObsidianNotePath` from
++ * `src/components/NotePreview.tsx` (with `isSafeNotePath` from
++ * `src/navigation.ts`): the server build (`tsconfig.server.json`) only compiles
++ * `server/` and `shared/` and cannot import the JSX reader. Every rule is
++ * copied verbatim — unqualified targets read with the vault's configured
++ * `newLinkFormat`, ambiguous and unresolved targets stay inert, traversal that
++ * escapes the root is rejected. `tests/backlinks-api.test.ts` pins both
++ * implementations to identical results so the port cannot drift.
++ */
++function safeDecode(value: string): string | null {
++  try {
++    return decodeURIComponent(value);
++  } catch {
++    return null;
++  }
++}
++
++function isSafeNotePath(value: unknown): value is string {
++  if (typeof value !== "string") return false;
++  if (!value || value.length > 1024 || value.trim() !== value) return false;
++  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
++  if (value.includes("\\") || value.startsWith("/")) return false;
++  if (/^[A-Za-z]:/.test(value)) return false;
++  const parts = value.split("/");
++  return parts.every(
++    (part) =>
++      part.length > 0 && part !== "." && part !== ".." && !part.startsWith("~"),
++  );
++}
++
++function relativeJoin(
++  currentPath: string | undefined,
++  target: string,
++): string | null {
++  if (!currentPath || !isSafeNotePath(currentPath)) return null;
++  const decoded = safeDecode(target);
++  if (!decoded || decoded.startsWith("/") || decoded.includes("\\")) {
++    return null;
++  }
++  const parts = currentPath.split("/").slice(0, -1);
++  for (const segment of decoded.split("/")) {
++    if (segment === "" || segment === ".") continue;
++    if (segment === "..") {
++      if (!parts.length) return null;
++      parts.pop();
++      continue;
++    }
++    parts.push(segment);
++  }
++  const resolved = parts.join("/");
++  return isSafeNotePath(resolved) ? resolved : null;
++}
++
++const NOTE_EXTENSION = /\.(md|markdown)$/i;
++
++export type ObsidianLinkFormat = "shortest" | "relative" | "absolute";
++
++export type ObsidianResolution = {
++  path: string | null;
++  reason: "resolved" | "missing" | "ambiguous" | "unsafe";
++};
++
++function formatMode(
++  format?:
++    | ObsidianLinkFormat
++    | { newLinkFormat: ObsidianLinkFormat }
++    | null,
++):
++  | { state: "configured"; format: ObsidianLinkFormat }
++  | { state: "unknown" }
++  | { state: "unspecified" } {
++  if (format === undefined) return { state: "unspecified" };
++  if (format === null) return { state: "unknown" };
++  const value = typeof format === "string" ? format : format.newLinkFormat;
++  if (value === "relative" || value === "absolute" || value === "shortest")
++    return { state: "configured", format: value };
++  return { state: "unknown" };
++}
++
++export function resolveObsidianNote(
++  target: string,
++  notes: readonly string[],
++  currentPath?: string,
++  format?:
++    | ObsidianLinkFormat
++    | { newLinkFormat: ObsidianLinkFormat }
++    | null,
++): ObsidianResolution {
++  const mode = formatMode(format);
++  const rawTarget = target.trim();
++  if (
++    !rawTarget ||
++    rawTarget.length > 1024 ||
++    /[\u0000-\u001f\u007f]/.test(rawTarget) ||
++    rawTarget.includes("\\")
++  ) {
++    return { path: null, reason: "unsafe" };
++  }
++  const decoded = safeDecode(rawTarget);
++  if (!decoded) return { path: null, reason: "unsafe" };
++  const cleaned = decoded.replace(/^<|>$/g, "");
++  if (!cleaned || cleaned.startsWith("//")) {
++    return { path: null, reason: "unsafe" };
++  }
++  const explicitRoot = cleaned.startsWith("/");
++  const explicitRelative =
++    cleaned.startsWith("./") || cleaned.startsWith("../");
++  const raw = cleaned.replace(/^\.\//, "");
++
++  const files = Array.from(
++    new Set(
++      notes.filter(
++        (note) => isSafeNotePath(note) && NOTE_EXTENSION.test(note),
++      ),
++    ),
++  );
++  const lower = (value: string) => value.toLowerCase();
++
++  type Match = { path: string } | { path: null; ambiguous: boolean };
++  const matchPath = (candidate: string): Match => {
++    const clean = candidate.replace(/^\/+/, "");
++    const exact = files.filter((note) => note === clean);
++    if (exact.length === 1) return { path: exact[0] };
++    if (exact.length > 1) return { path: null, ambiguous: true };
++    const folded = files.filter((note) => lower(note) === lower(clean));
++    if (folded.length === 1) return { path: folded[0] };
++    return { path: null, ambiguous: folded.length > 1 };
++  };
++
++  const withExt = NOTE_EXTENSION.test(raw) ? raw : `${raw}.md`;
++  const relative =
++    !explicitRoot && currentPath
++      ? relativeJoin(currentPath, withExt)
++      : null;
++  const rootCandidate = withExt.replace(/^\/+/, "");
++
++  if (explicitRelative) {
++    const only = relative ? matchPath(relative) : { path: null };
++    if (only.path) return { path: only.path, reason: "resolved" };
++    return {
++      path: null,
++      reason: "ambiguous" in only && only.ambiguous ? "ambiguous" : "missing",
++    };
++  }
++  if (explicitRoot) {
++    const only = matchPath(rootCandidate);
++    if (only.path) return { path: only.path, reason: "resolved" };
++    return {
++      path: null,
++      reason: "ambiguous" in only && only.ambiguous ? "ambiguous" : "missing",
++    };
++  }
++
++  if (mode.state === "unknown") {
++    // The settings read failed or is still pending, so the format-dependent
++    // meaning of an unqualified target is unknown. Only the explicit forms
++    // above may select a note; guessing would open a different real file.
++    return { path: null, reason: "missing" };
++  }
++
++  if (mode.state === "configured" && mode.format === "relative") {
++    // The vault writes source-relative links, so the other interpretation is
++    // not a candidate: opening it would be a guess at a different note.
++    const only = relative ? matchPath(relative) : { path: null };
++    if (only.path) return { path: only.path, reason: "resolved" };
++    return {
++      path: null,
++      reason: "ambiguous" in only && only.ambiguous ? "ambiguous" : "missing",
++    };
++  }
++  if (mode.state === "configured" && mode.format === "absolute") {
++    // The vault writes vault-root links; a same-spelling source-relative note
++    // stays unresolved rather than being substituted.
++    const only = matchPath(rootCandidate);
++    if (only.path) return { path: only.path, reason: "resolved" };
++    return {
++      path: null,
++      reason: "ambiguous" in only && only.ambiguous ? "ambiguous" : "missing",
++    };
++  }
++
++  // Shortest (and the legacy no-format mode) search by basename, so a bare
++  // target whose basename is not unique is ambiguous even when one exact
++  // vault-root or source-relative file happens to exist.
++  const bareWithExt = withExt.replace(/^\/+/, "");
++  const barePath = bareWithExt.replace(NOTE_EXTENSION, "");
++  const bare = !barePath.includes("/");
++  const baseName = barePath.split("/").pop() ?? "";
++  if (
++    bare &&
++    files.filter((note) => {
++      const path = note.replace(NOTE_EXTENSION, "");
++      return (path.split("/").pop() ?? "") === baseName;
++    }).length > 1
++  ) {
++    return { path: null, reason: "ambiguous" };
++  }
++
++  const relativeMatch = relative ? matchPath(relative) : { path: null };
++  const rootMatch = matchPath(rootCandidate);
++  const relativeAmbiguous =
++    "ambiguous" in relativeMatch && relativeMatch.ambiguous;
++  const rootAmbiguous = "ambiguous" in rootMatch && rootMatch.ambiguous;
++  if (
++    (relativeMatch.path && rootAmbiguous) ||
++    (rootMatch.path && relativeAmbiguous)
++  ) {
++    // A unique interpretation cannot be chosen while the other interpretation
++    // could also name a different existing file through case folding.
++    return { path: null, reason: "ambiguous" };
++  }
++  if (
++    relativeMatch.path &&
++    rootMatch.path &&
++    relativeMatch.path !== rootMatch.path
++  ) {
++    // Without the configured link format this target has two safe meanings.
++    return { path: null, reason: "ambiguous" };
++  }
++  if (relativeMatch.path) {
++    return { path: relativeMatch.path, reason: "resolved" };
++  }
++  if (rootMatch.path) {
++    return { path: rootMatch.path, reason: "resolved" };
++  }
++  if (
++    ("ambiguous" in relativeMatch && relativeMatch.ambiguous) ||
++    ("ambiguous" in rootMatch && rootMatch.ambiguous)
++  ) {
++    return { path: null, reason: "ambiguous" };
++  }
++
++  const exactNoExt = withExt.replace(NOTE_EXTENSION, "");
++  const exactSuffix = files.filter((note) => {
++    const path = note.replace(NOTE_EXTENSION, "");
++    return path === exactNoExt || path.endsWith("/" + exactNoExt);
++  });
++  if (exactSuffix.length === 1) {
++    return { path: exactSuffix[0], reason: "resolved" };
++  }
++  if (exactSuffix.length > 1) {
++    return { path: null, reason: "ambiguous" };
++  }
++
++  const normalized = lower(withExt.replace(NOTE_EXTENSION, ""));
++  const suffixMatches = files.filter((note) => {
++    const path = lower(note.replace(NOTE_EXTENSION, ""));
++    return path === normalized || path.endsWith("/" + normalized);
++  });
++  if (suffixMatches.length === 1) {
++    return { path: suffixMatches[0], reason: "resolved" };
++  }
++  if (suffixMatches.length > 1) {
++    return { path: null, reason: "ambiguous" };
++  }
++  return { path: null, reason: "missing" };
++}
++
++/** Convenience form; null covers every unresolved reason. */
++export function resolveObsidianNotePath(
++  target: string,
++  notes: readonly string[],
++  currentPath?: string,
++  format?:
++    | ObsidianLinkFormat
++    | { newLinkFormat: ObsidianLinkFormat }
++    | null,
++): string | null {
++  return resolveObsidianNote(target, notes, currentPath, format).path;
++}
++
++/* ------------------------------------------------------------------ *
++ * Backlink index
++ * ------------------------------------------------------------------ */
++
++/**
++ * Minimal structural view of the mdast tree the reader's own parser produces
++ * (remark-parse + remark-gfm via react-markdown in `NotePreview`). Parsing
++ * with the same pipeline is what keeps link extraction honest: reference
++ * links resolve through their definitions, destinations with balanced
++ * parentheses work, and four-space-indented text is code, not a link. Node
++ * positions are the Markdown source offsets and 1-based lines.
++ */
++type MdNode = {
++  type: string;
++  value?: string;
++  url?: string;
++  identifier?: string;
++  children?: MdNode[];
++  position?: {
++    start: { offset: number; line: number; column: number };
++    end: { offset: number; line: number; column: number };
++  };
++};
++
++const markdownParser = unified().use(remarkParse).use(remarkGfm);
++
++function parseMarkdown(content: string): MdNode {
++  return markdownParser.parse(content) as unknown as MdNode;
++}
++
++const WIKILINK = /(!?)\[\[([^\[\]\n\r]*)\]\]/g;
++const WORD_CHAR = /[\p{L}\p{N}_]/u;
++const CONTEXT_MAX = 240;
++const NOTE_SCHEME = "note:";
++
++function escapeRegExp(value: string): string {
++  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
++}
++
++/** True when the character at `at` was backslash-escaped in the source. */
++function isEscaped(line: string, at: number): boolean {
++  let backslashes = 0;
++  for (let cursor = at - 1; cursor >= 0 && line[cursor] === "\\"; cursor--) {
++    backslashes += 1;
++  }
++  return backslashes % 2 === 1;
++}
++
++function overlapsAny(
++  spans: [number, number][],
++  start: number,
++  end: number,
++): boolean {
++  return spans.some(([a, b]) => start < b && a < end);
++}
++
++/** Wikilink inner text to its bare target; `#heading` and `|alias` dropped. */
++function parseWikiTarget(inner: string): string | null {
++  if (!inner || inner.length > 512 || /[\n\r[\]]/.test(inner)) return null;
++  const pipe = inner.indexOf("|");
++  const targetPart = (pipe === -1 ? inner : inner.slice(0, pipe)).trim();
++  const hash = targetPart.indexOf("#");
++  const target = (hash === -1 ? targetPart : targetPart.slice(0, hash)).trim();
++  return target || null;
++}
++
++/** CommonMark reference-label normalization for definition lookup. */
++function normalizeIdentifier(value: string): string {
++  return value.trim().toLowerCase().replace(/\s+/g, " ");
++}
++
++/** Reference definitions by normalized label, for reference links. */
++function collectDefinitions(root: MdNode): Map<string, string> {
++  const defs = new Map<string, string>();
++  const walk = (node: MdNode) => {
++    if (
++      node.type === "definition" &&
++      node.identifier &&
++      typeof node.url === "string"
++    ) {
++      // CommonMark: the first matching definition takes precedence — the
++      // reader renders the first href and ignores later duplicates.
++      const key = normalizeIdentifier(node.identifier);
++      if (!defs.has(key)) defs.set(key, node.url);
++    }
++    for (const child of node.children ?? []) walk(child);
++  };
++  walk(root);
++  return defs;
++}
++
++/**
++ * Markdown link destination to either a format-dependent bare target or the
++ * reader's exact `note:` path form, mirroring the reader's anchor:
++ * `#heading` stays local, real schemes are never notes. The `note:` form is
++ * the reader's own resolved-link URL — an exact workspace path that
++ * `NoteAnchor` opens as-is, so it is never re-read through link-format
++ * resolution (a duplicate basename must not swallow it).
++ */
++function classifyDestination(raw: string): {
++  target: string | null;
++  exact: string | null;
++} {
++  let value = raw.trim();
++  if (value.startsWith("<") && value.endsWith(">")) value = value.slice(1, -1);
++  value = value.trim();
++  if (!value || value.startsWith("#")) return { target: null, exact: null };
++  if (value.startsWith(NOTE_SCHEME)) {
++    const decoded = safeDecode(value.slice(NOTE_SCHEME.length));
++    return decoded && isSafeNotePath(decoded)
++      ? { target: null, exact: decoded }
++      : { target: null, exact: null };
++  }
++  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(value);
++  if (scheme || value.startsWith("//")) return { target: null, exact: null };
++  return {
++    target: safeDecode(value.split("#")[0].split("?")[0]) || null,
++    exact: null,
++  };
++}
++
++/** One-line context for a hit: the trimmed line, windowed when very long. */
++function oneLineContext(line: string, at: number): string {
++  const text = line.trim();
++  if (text.length <= CONTEXT_MAX) return text;
++  const atText = at - (line.length - line.trimStart().length);
++  const start = Math.max(
++    0,
++    Math.min(Math.max(0, atText) - 80, text.length - CONTEXT_MAX),
++  );
++  const end = Math.min(text.length, start + CONTEXT_MAX);
++  return (
++    (start > 0 ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "")
++  );
++}
++
++function compareHits(a: BacklinkHit, b: BacklinkHit): number {
++  if (a.source !== b.source) return a.source < b.source ? -1 : 1;
++  return a.line - b.line;
++}
++
++/**
++ * Pure backlink index over the vault's notes. `linked` holds sources whose
++ * link syntax resolves to the target through the exact `resolveObsidianNote`
++ * contract — or, for the reader's `note:` link form, the exact path the
++ * reader would open; `unlinked` holds plain-text occurrences of the target's
++ * basename outside code and link machinery. A mention is classified as one
++ * or the other, never both. Unlinked mentions are name-based: every note
++ * sharing the target's basename sees them, and only the note's own file is
++ * excluded (a note mentioning itself is not a backlink). Links, reference
++ * definitions and code boundaries come from the same Markdown tree the
++ * reader parses. `content: null` marks a note that is listed but unreadable:
++ * its path stays in the resolution namespace — so a duplicate basename still
++ * makes a bare target ambiguous — but it contributes no hits. Every file
++ * gets an entry, hits sorted by source then line. Link-shaped text that
++ * resolves to nothing is left inert — neither linked nor a plain-text
++ * mention — exactly as the reader renders it.
++ */
++export function buildBacklinkIndex(
++  files: { path: string; content: string | null }[],
++  settings: WorkspaceLinkSettings,
++): Map<string, BacklinksResult> {
++  const notes = Array.from(new Set(files.map((file) => file.path))).sort();
++  const noteSet = new Set(notes);
++  const index = new Map<string, BacklinksResult>(
++    notes.map((path) => [path, { linked: [], unlinked: [] }]),
++  );
++  const byBasename = new Map<string, string[]>();
++  for (const path of notes) {
++    const base = posix.basename(path.replace(NOTE_EXTENSION, ""));
++    const key = base.toLowerCase();
++    const owners = byBasename.get(key);
++    if (owners) owners.push(path);
++    else byBasename.set(key, [path]);
++  }
++
++  const scanned = new Set<string>();
++  for (const file of files) {
++    if (scanned.has(file.path)) continue;
++    scanned.add(file.path);
++    if (file.content === null) continue;
++    const content = file.content;
++    const lines = content.split("\n");
++    const lineStarts = [0];
++    for (let i = 0; i < content.length; i++) {
++      if (content[i] === "\n") lineStarts.push(i + 1);
++    }
++    const lineOf = (offset: number): number => {
++      let low = 0;
++      let high = lineStarts.length;
++      while (low < high) {
++        const mid = (low + high) >> 1;
++        if (lineStarts[mid] <= offset) low = mid + 1;
++        else high = mid;
++      }
++      return low;
++    };
++    const contextAt = (offset: number): string => {
++      const line = lineOf(offset);
++      return oneLineContext(
++        lines[line - 1].replace(/\r$/, ""),
++        offset - lineStarts[line - 1],
++      );
++    };
++
++    // Extract from the reader's Markdown tree: text nodes hold prose (and
++    // the wikilinks the reader splits out of them), link nodes hold
++    // destinations, everything else — code, raw HTML, reference definitions
++    // and link labels — is neither a link nor plain-text mention.
++    const root = parseMarkdown(content);
++    const defs = collectDefinitions(root);
++    const tokens: {
++      at: number;
++      target: string | null;
++      exact: string | null;
++    }[] = [];
++    const prose: {
++      start: number;
++      slice: string;
++      excluded: [number, number][];
++    }[] = [];
++    const visit = (node: MdNode): void => {
++      const pos = node.position;
++      switch (node.type) {
++        case "text": {
++          if (!pos) break;
++          const slice = content.slice(pos.start.offset, pos.end.offset);
++          const excluded: [number, number][] = [];
++          for (const m of slice.matchAll(WIKILINK)) {
++            const at = m.index ?? 0;
++            if (isEscaped(slice, at)) continue;
++            excluded.push([at, at + m[0].length]);
++            tokens.push({
++              at: pos.start.offset + at,
++              target: parseWikiTarget(m[2]),
++              exact: null,
++            });
++          }
++          prose.push({ start: pos.start.offset, slice, excluded });
++          break;
++        }
++        case "link": {
++          if (!pos || typeof node.url !== "string") break;
++          tokens.push({
++            at: pos.start.offset,
++            ...classifyDestination(node.url),
++          });
++          break; // the label is link source, never plain prose
++        }
++        case "linkReference": {
++          if (!pos) break;
++          const def = defs.get(normalizeIdentifier(node.identifier ?? ""));
++          if (def !== undefined)
++            tokens.push({ at: pos.start.offset, ...classifyDestination(def) });
++          break;
++        }
++        case "image":
++        case "imageReference":
++        case "definition":
++        case "code":
++        case "inlineCode":
++        case "html":
++          break; // assets, link machinery and code: never links, never prose
++        default:
++          for (const child of node.children ?? []) visit(child);
++      }
++    };
++    visit(root);
++
++    const linkedSeen = new Set<string>();
++    for (const token of tokens) {
++      let resolved: string | null = null;
++      if (token.exact !== null) {
++        // `note:` destinations are exact paths — the reader opens them as-is.
++        resolved = noteSet.has(token.exact) ? token.exact : null;
++      } else if (token.target) {
++        resolved = resolveObsidianNote(
++          token.target,
++          notes,
++          file.path,
++          settings,
++        ).path;
++      }
++      if (!resolved || resolved === file.path) continue;
++      const line = lineOf(token.at);
++      const key = `${resolved}\u0000${line}`;
++      if (linkedSeen.has(key)) continue;
++      linkedSeen.add(key);
++      index.get(resolved)?.linked.push({
++        source: file.path,
++        line,
++        context: contextAt(token.at),
++      });
++    }
++
++    const unlinkedSeen = new Set<string>();
++    for (const [group, owners] of byBasename) {
++      const targets = owners.filter((path) => path !== file.path);
++      if (!targets.length) continue;
++      const base = posix.basename(owners[0].replace(NOTE_EXTENSION, ""));
++      for (const node of prose) {
++        for (const m of node.slice.matchAll(
++          new RegExp(escapeRegExp(base), "gi"),
++        )) {
++          const at = m.index ?? 0;
++          const end = at + m[0].length;
++          if (at > 0 && WORD_CHAR.test(node.slice[at - 1])) continue;
++          if (end < node.slice.length && WORD_CHAR.test(node.slice[end]))
++            continue;
++          if (overlapsAny(node.excluded, at, end)) continue;
++          const line = lineOf(node.start + at);
++          const key = `${group}\u0000${line}`;
++          if (unlinkedSeen.has(key)) continue;
++          unlinkedSeen.add(key);
++          for (const path of targets) {
++            index.get(path)?.unlinked.push({
++              source: file.path,
++              line,
++              context: contextAt(node.start + at),
++            });
++          }
++        }
++      }
++    }
++  }
++
++  for (const result of index.values()) {
++    result.linked.sort(compareHits);
++    result.unlinked.sort(compareHits);
++  }
++  return index;
++}
+diff --git a/shared/types.ts b/shared/types.ts
+index c1ab16f..e8a70f9 100644
+--- a/shared/types.ts
++++ b/shared/types.ts
+@@ -526,3 +526,6 @@ export type AuthStatus = {
+   authenticated: boolean;
+   user: string | null;
+ };
++
++export type BacklinkHit = { source: string; line: number; context: string };
++export type BacklinksResult = { linked: BacklinkHit[]; unlinked: BacklinkHit[] };
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 78a936f..9ff6c5d 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -30,6 +30,7 @@ import {
+ } from "../navigation";
+ import { FileHistory } from "./FileHistory";
+ import NoteEditor from "./notes/NoteEditor";
++import PageIdentity from "./notes/PageIdentity";
+ import { NotePreview, resolveObsidianNotePath } from "./NotePreview";
+ import { ConfirmDialog } from "./ui/confirm-dialog";
+ import "./x-workspace.css";
+@@ -2757,6 +2758,20 @@ export function XWorkspace({
+           </>
+         ) : view === "files" && note ? (
+           <>
++            {!historyOpen && (
++              <PageIdentity
++                key={note.path}
++                noteKey={note.path}
++                value={draft}
++                onChange={(next) => {
++                  setDraft(next);
++                  setMessage("");
++                }}
++                resolveCover={(source) =>
++                  resolveAssetUrl(source, { currentPath: note.path })
++                }
++              />
++            )}
+             <div className="editor-heading">
+               <div className="editor-title">
+                 <button
+@@ -2918,6 +2933,7 @@ export function XWorkspace({
+             ) : (
+               <NoteEditor
+                 value={draft}
++                currentPath={note.path}
+                 onChange={(next) => {
+                   setDraft(next);
+                   setMessage("");
+diff --git a/src/components/notes/NoteEditor.tsx b/src/components/notes/NoteEditor.tsx
+index 03696dc..e6f3b8b 100644
+--- a/src/components/notes/NoteEditor.tsx
++++ b/src/components/notes/NoteEditor.tsx
+@@ -1,12 +1,7 @@
+ import { useEffect, useRef } from "react";
+ import { Compartment, EditorState, type Extension } from "@codemirror/state";
+ import { EditorView, keymap } from "@codemirror/view";
+-import {
+-  defaultKeymap,
+-  history,
+-  historyKeymap,
+-  indentWithTab,
+-} from "@codemirror/commands";
++import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+ import { markdown } from "@codemirror/lang-markdown";
+ import { bracketMatching } from "@codemirror/language";
+ import {
+@@ -17,28 +12,12 @@ import {
+ } from "@codemirror/autocomplete";
+ import { searchKeymap } from "@codemirror/search";
+ import { Autolink, Strikethrough, Table, TaskList } from "@lezer/markdown";
+-
+-/**
+- * The editor shell preserves the document's raw text exactly: a leading BOM
+- * (U+FEFF) is ordinary content to CodeMirror and round-trips untouched, and
+- * the source newline convention (LF or CRLF) is re-applied on every emission,
+- * mirroring `encodeEditableText` in XWorkspace. CodeMirror documents are
+- * line-based with "\n" separators internally, so the convention is tracked
+- * from the incoming value and mapped back at the onChange boundary.
+- */
+-type Newline = "\n" | "\r\n";
+-
+-function newlineOf(text: string): Newline {
+-  return text.includes("\r\n") ? "\r\n" : "\n";
+-}
+-
+-function toDocumentText(text: string): string {
+-  return text.replace(/\r\n?/g, "\n");
+-}
+-
+-function fromDocumentText(docText: string, newline: Newline): string {
+-  return newline === "\r\n" ? docText.replace(/\n/g, "\r\n") : docText;
+-}
++import type { WorkspaceLinkSettings } from "../../../shared/types";
++import {
++  noteDecorationContext,
++  noteDecorations,
++  type NoteDecorationConfig,
++} from "./decorations";
+ 
+ /**
+  * Theme drawn only from the token variables in `src/tokens.css` (violet
+@@ -106,6 +85,13 @@ export function noteExtensions(): Extension[] {
+     markdown({
+       extensions: [Autolink, Strikethrough, Table, TaskList],
+     }),
++    // Live-preview decorations (wikilinks, dimmed syntax, heading chrome);
++    // link resolution data arrives through the `noteDecorationContext` facet.
++    noteDecorations,
++    // Raw bytes rule: only "\n" separates lines, so "\r\n" and lone "\r" are
++    // ordinary document content. Every separator therefore survives edits,
++    // undo and prop echoes byte-exactly instead of being normalized.
++    EditorState.lineSeparator.of("\n"),
+     EditorView.lineWrapping,
+     noteTheme,
+     history(),
+@@ -118,7 +104,6 @@ export function noteExtensions(): Extension[] {
+       ...searchKeymap,
+       ...historyKeymap,
+       ...completionKeymap,
+-      indentWithTab,
+     ]),
+   ];
+ }
+@@ -126,266 +111,183 @@ export function noteExtensions(): Extension[] {
+ export interface NoteEditorProps {
+   /** Fully controlled document text; never normalized on the way back out. */
+   value: string;
+-  /** Receives the exact document text after every change. */
++  /** Receives the exact document text after every editor-originated change. */
+   onChange: (next: string) => void;
+   readOnly?: boolean;
++  /**
++   * Workspace-relative path of the note being edited. Feeds live-preview link
++   * resolution together with `noteNames`/`linkSettings`, and scopes the undo
++   * history: switching notes starts from a fresh history so `undo` can never
++   * cross notes.
++   */
++  currentPath?: string;
++  /**
++   * Workspace-relative paths of the workspace's actual notes (the same
++   * listing the tree uses). Links only ever resolve against this list.
++   */
++  noteNames?: readonly string[];
++  /**
++   * The workspace's authoritative Obsidian link settings. `null`/omitted is
++   * the documented "format unknown" mode: unqualified links stay inert until
++   * the real settings arrive (see the `resolveObsidianNote` contract).
++   */
++  linkSettings?: WorkspaceLinkSettings | null;
+ }
+ 
+ /**
+  * CodeMirror 6 editor shell for Markdown notes. It consumes the same
+  * value/onChange contract the textarea had, so `useDraft` reconciliation and
+  * the global dirty guard are untouched: the emitted text is the full document
+- * with the source newline convention and any leading BOM preserved exactly.
++ * with any leading BOM and every line separator preserved exactly.
++ *
++ * Input handling is pure CodeMirror; test tooling talks to the editor through
++ * the legacy textarea adapter in `tests/setup.ts`, which only claims
++ * untrusted (synthetic) events.
+  */
+ export default function NoteEditor({
+   value,
+   onChange,
+   readOnly = false,
++  currentPath,
++  noteNames,
++  linkSettings,
+ }: NoteEditorProps) {
+   const hostRef = useRef<HTMLDivElement | null>(null);
+   const viewRef = useRef<EditorView | null>(null);
+-  const readOnlyCompartmentRef = useRef<Compartment | null>(null);
++  const compartmentsRef = useRef<{
++    readOnly: Compartment;
++    noteContext: Compartment;
++  } | null>(null);
+   const onChangeRef = useRef(onChange);
+   onChangeRef.current = onChange;
+-  const valueRef = useRef(value);
+-  const newlineRef = useRef<Newline>(newlineOf(value));
++  // True while the controlled prop is being applied; those updates are not
++  // editor changes and must never emit or enter the undo history.
++  const externalSyncRef = useRef(false);
++  const identityRef = useRef(currentPath);
++  const noteContextRef = useRef<NoteDecorationConfig>({
++    linkSettings: linkSettings ?? null,
++    notes: noteNames ?? [],
++    currentPath,
++  });
++  noteContextRef.current = {
++    linkSettings: linkSettings ?? null,
++    notes: noteNames ?? [],
++    currentPath,
++  };
++
++  function compartments() {
++    if (!compartmentsRef.current) {
++      compartmentsRef.current = {
++        readOnly: new Compartment(),
++        noteContext: new Compartment(),
++      };
++    }
++    return compartmentsRef.current;
++  }
++
++  function buildState(text: string): EditorState {
++    const {
++      readOnly: readOnlyCompartment,
++      noteContext: noteContextCompartment,
++    } = compartments();
++    return EditorState.create({
++      doc: text,
++      extensions: [
++        ...noteExtensions(),
++        // Reuse the textarea's `.markdown-editor` box (flex sizing, inset
++        // padding) so the editor fills the pane exactly as before.
++        EditorView.editorAttributes.of({ class: "markdown-editor" }),
++        readOnlyCompartment.of([
++          EditorState.readOnly.of(readOnly),
++          EditorView.editable.of(!readOnly),
++        ]),
++        noteContextCompartment.of(
++          noteDecorationContext.of(noteContextRef.current),
++        ),
++        EditorView.contentAttributes.of({
++          "aria-label": "Markdown editor",
++        }),
++        EditorView.updateListener.of((update) => {
++          // Only editor-originated changes emit. Controlled prop syncs are
++          // applied through `view.setState` and flagged as external — the
++          // distinction is by transaction origin, never by comparing the
++          // emitted text against the current prop.
++          if (!update.docChanged || externalSyncRef.current) return;
++          onChangeRef.current(update.state.doc.toString());
++        }),
++      ],
++    });
++  }
+ 
+   useEffect(() => {
+     const host = hostRef.current;
+     if (!host) return;
+-    const readOnlyCompartment = new Compartment();
+-    readOnlyCompartmentRef.current = readOnlyCompartment;
+-    // Textarea caret semantics the surrounding tests (and keyboard-first
+-    // use) rely on: typing appends at the end of the document until the user
+-    // deliberately places the caret with a pointer.
+-    let placeAtEnd = true;
+-    let pointerPressed = false;
+-
+     const view = new EditorView({
+       parent: host,
+-      state: EditorState.create({
+-        doc: toDocumentText(valueRef.current),
+-        extensions: [
+-          ...noteExtensions(),
+-          // Reuse the textarea's `.markdown-editor` box (flex sizing, inset
+-          // padding) so the editor fills the pane exactly as before.
+-          EditorView.editorAttributes.of({ class: "markdown-editor" }),
+-          readOnlyCompartment.of([
+-            EditorState.readOnly.of(readOnly),
+-            EditorView.editable.of(!readOnly),
+-          ]),
+-          EditorView.contentAttributes.of({
+-            "aria-label": "Markdown editor",
+-          }),
+-          EditorView.updateListener.of((update) => {
+-            if (!update.docChanged) return;
+-            const text = fromDocumentText(
+-              update.state.doc.toString(),
+-              newlineRef.current,
+-            );
+-            if (text !== valueRef.current) onChangeRef.current(text);
+-          }),
+-        ],
+-      }),
++      state: buildState(value),
+     });
+     viewRef.current = view;
+-
+-    const content = view.contentDOM;
+-    // The labelled element must read and write like the textarea it replaced:
+-    // tooling and tests get/set `.value` and dispatch `change` on it. The
+-    // setter runs the text through the same controlled path as typing.
+-    Object.defineProperty(content, "value", {
+-      configurable: true,
+-      get: () =>
+-        fromDocumentText(view.state.doc.toString(), newlineRef.current),
+-      set: (next: string) => {
+-        newlineRef.current = newlineOf(next);
+-        const docText = toDocumentText(next);
+-        if (docText === view.state.doc.toString()) return;
+-        view.dispatch({
+-          changes: { from: 0, to: view.state.doc.length, insert: docText },
+-          selection: { anchor: docText.length },
+-        });
+-      },
+-    });
+-
+-    function placeCaretAtEnd() {
+-      const end = view.state.doc.length;
+-      const main = view.state.selection.main;
+-      if (main.empty && main.head === end) return;
+-      view.dispatch({ selection: { anchor: end } });
+-    }
+-
+-    // Map the live DOM selection into the document where possible (a
+-    // select-all before clearing, for example); fall back to the editor's own
+-    // selection, which synthetic typing keeps at the caret contract position.
+-    function editRange(): { from: number; to: number } {
+-      const selection = content.ownerDocument.getSelection();
+-      try {
+-        if (selection && selection.rangeCount > 0) {
+-          const range = selection.getRangeAt(0);
+-          if (!range.collapsed) {
+-            const from = view.posAtDOM(range.startContainer, range.startOffset);
+-            const to = view.posAtDOM(range.endContainer, range.endOffset);
+-            if (
+-              Number.isFinite(from) &&
+-              Number.isFinite(to) &&
+-              from <= to &&
+-              to <= view.state.doc.length
+-            ) {
+-              return { from, to };
+-            }
+-          }
+-        }
+-      } catch {
+-        // Detached DOM nodes after a redraw: use the editor selection.
+-      }
+-      const main = view.state.selection.main;
+-      return { from: main.from, to: main.to };
+-    }
+-
+-    function replaceRange(from: number, to: number, insert: string) {
+-      view.dispatch({
+-        changes: { from, to, insert },
+-        selection: { anchor: from + insert.length },
+-      });
+-    }
+-
+-    function stateRange(): { from: number; to: number } {
+-      const main = view.state.selection.main;
+-      return { from: main.from, to: main.to };
+-    }
+-
+-    // Synthetic input (test tooling dispatches untrusted events) is applied
+-    // through transactions instead of DOM mutation: jsdom's editing model
+-    // does not reliably drive CodeMirror's DOM observer for deletions, and
+-    // `userEvent.type` clicks first, which a layout-less DOM answers with the
+-    // caret parked at position 0. Real keystrokes are trusted and stay 100%
+-    // on the native path. Insertions follow the textarea caret contract
+-    // (typing appends at the end); deletions honor the live DOM selection so
+-    // a select-all-then-clear still empties the document.
+-    const onBeforeInput = (event: Event) => {
+-      if (event.isTrusted) return;
+-      event.preventDefault();
+-      if (view.state.readOnly) return;
+-      const inputEvent = event as InputEvent;
+-      const inputType = inputEvent.inputType;
+-      const data = inputEvent.data ?? "";
+-      switch (inputType) {
+-        case "insertText":
+-        case "insertReplacementText":
+-        case "insertFromPaste":
+-        case "insertFromDrop": {
+-          const { from, to } = stateRange();
+-          if (data) replaceRange(from, to, data);
+-          break;
+-        }
+-        case "insertParagraph":
+-        case "insertLineBreak": {
+-          const { from, to } = stateRange();
+-          replaceRange(from, to, "\n");
+-          break;
+-        }
+-        case "deleteContentBackward":
+-        case "deleteWordBackward":
+-        case "deleteSoftLineBackward": {
+-          const { from, to } = editRange();
+-          if (from !== to) replaceRange(from, to, "");
+-          else replaceRange(Math.max(0, from - 1), from, "");
+-          break;
+-        }
+-        case "deleteContentForward":
+-        case "deleteWordForward":
+-        case "deleteSoftLineForward": {
+-          const { from, to } = editRange();
+-          if (from !== to) replaceRange(from, to, "");
+-          else
+-            replaceRange(from, Math.min(view.state.doc.length, from + 1), "");
+-          break;
+-        }
+-        case "deleteByCut":
+-        case "deleteByDrag":
+-        case "deleteContent": {
+-          const { from, to } = editRange();
+-          replaceRange(from, to, "");
+-          break;
+-        }
+-        default:
+-          break;
+-      }
+-    };
+-
+-    const onMouseDown = () => {
+-      pointerPressed = true;
+-    };
+-    const onFocus = () => {
+-      placeAtEnd = !pointerPressed;
+-      pointerPressed = false;
+-    };
+-    const onKeyDown = (event: KeyboardEvent) => {
+-      if (event.isComposing) return;
+-      const insertsText = event.key.length === 1 || event.key === "Enter";
+-      if (!event.isTrusted) {
+-        // Synthetic typing always appends at the end: tooling clicks before
+-        // typing, and a layout-less DOM cannot express a click position.
+-        if (insertsText) placeCaretAtEnd();
+-        return;
+-      }
+-      // Real keystrokes: preserve the textarea caret contract only until the
+-      // user places the caret deliberately (pointer or navigation key).
+-      if (!placeAtEnd) return;
+-      if (!insertsText) {
+-        placeAtEnd = false;
+-        return;
+-      }
+-      placeCaretAtEnd();
+-    };
+-    content.addEventListener("beforeinput", onBeforeInput, true);
+-    content.addEventListener("mousedown", onMouseDown);
+-    content.addEventListener("focus", onFocus);
+-    content.addEventListener("keydown", onKeyDown, true);
+-
+     return () => {
+-      content.removeEventListener("beforeinput", onBeforeInput, true);
+-      content.removeEventListener("mousedown", onMouseDown);
+-      content.removeEventListener("focus", onFocus);
+-      content.removeEventListener("keydown", onKeyDown, true);
+-      delete (content as unknown as Record<string, unknown>).value;
+       view.destroy();
+       viewRef.current = null;
+-      readOnlyCompartmentRef.current = null;
+     };
+     // The view is created once; every prop is reconciled by the effects below.
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, []);
+ 
+-  // Fully controlled: the prop is authoritative. A user edit is echoed back as
+-  // an identical value, which leaves the document untouched; anything else
+-  // replaces the document (caret at the end, like setting `textarea.value`).
++  // Fully controlled: the value prop is authoritative, and authoritative
++  // updates are applied outside the user's undo history. The prop is also
++  // what the parent echoes back for editor-originated changes — an echo
++  // matches the document and leaves both document and history untouched. A
++  // fresh state (rather than a transaction) keeps `undo` scoped: it can never
++  // map an inverse from before a replacement into the current text, and a
++  // note switch (`currentPath`) always starts a fresh history.
+   useEffect(() => {
+-    valueRef.current = value;
+-    newlineRef.current = newlineOf(value);
+     const view = viewRef.current;
+     if (!view) return;
+-    const docText = toDocumentText(value);
+-    if (docText === view.state.doc.toString()) return;
+-    view.dispatch({
+-      changes: { from: 0, to: view.state.doc.length, insert: docText },
+-      selection: { anchor: docText.length },
+-    });
+-  }, [value]);
++    const identityChanged = identityRef.current !== currentPath;
++    identityRef.current = currentPath;
++    if (!identityChanged && value === view.state.doc.toString()) return;
++    externalSyncRef.current = true;
++    try {
++      view.setState(buildState(value));
++    } finally {
++      externalSyncRef.current = false;
++    }
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [value, currentPath]);
+ 
+   useEffect(() => {
+     const view = viewRef.current;
+-    const compartment = readOnlyCompartmentRef.current;
+-    if (!view || !compartment) return;
++    const compartments = compartmentsRef.current;
++    if (!view || !compartments) return;
+     view.dispatch({
+-      effects: compartment.reconfigure([
++      effects: compartments.readOnly.reconfigure([
+         EditorState.readOnly.of(readOnly),
+         EditorView.editable.of(!readOnly),
+       ]),
+     });
+   }, [readOnly]);
+ 
++  // Link resolution context (note list, current path, link settings) feeds
++  // the live-preview decorations. The values are read from a ref so a stable
++  // serialized key is the only dependency: callers may pass fresh arrays.
++  const noteContextKey = JSON.stringify([
++    linkSettings ?? null,
++    noteNames ?? [],
++    currentPath ?? null,
++  ]);
++  useEffect(() => {
++    const view = viewRef.current;
++    const compartments = compartmentsRef.current;
++    if (!view || !compartments) return;
++    view.dispatch({
++      effects: compartments.noteContext.reconfigure(
++        noteDecorationContext.of(noteContextRef.current),
++      ),
++    });
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [noteContextKey]);
++
+   return <div ref={hostRef} style={{ display: "contents" }} />;
+ }
+diff --git a/src/components/notes/PageIdentity.tsx b/src/components/notes/PageIdentity.tsx
+new file mode 100644
+index 0000000..ce7a02a
+--- /dev/null
++++ b/src/components/notes/PageIdentity.tsx
+@@ -0,0 +1,274 @@
++import { useLayoutEffect, useState } from "react";
++import { parseIdentity, updateIdentity } from "./pageIdentity";
++
++/**
++ * Notion-style page identity above the note title: a cover strip and a page
++ * icon, both read from and written to the note's frontmatter through the same
++ * value/onChange contract as the editor, so drafts and the dirty guard stay
++ * coherent.
++ */
++
++/** Small curated set; enough to pick a page icon without a picker dependency. */
++const ICON_CHOICES = [
++  "📚",
++  "📝",
++  "💡",
++  "🚀",
++  "⭐",
++  "🔥",
++  "🎯",
++  "🧠",
++  "🌱",
++  "🔧",
++  "🎨",
++  "🗺️",
++  "🧩",
++  "📌",
++  "💬",
++  "✅",
++  "🧭",
++  "📈",
++  "🧪",
++  "⚡",
++  "🔍",
++  "❤️",
++];
++
++const CSS = `
++.page-identity { display: flex; flex-direction: column; gap: 8px; }
++.page-identity-cover {
++  height: 96px; border-radius: 8px; overflow: hidden;
++  background: var(--surface); border: 1px solid var(--border);
++  display: flex; align-items: center;
++}
++.page-identity-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
++.page-identity-cover-empty {
++  color: var(--muted); font-size: 12px; padding: 0 12px;
++  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
++}
++.page-identity-row { display: flex; align-items: center; gap: 8px; position: relative; }
++.page-identity-icon {
++  font-size: 32px; line-height: 1; padding: 4px 8px; border-radius: 8px;
++  background: transparent; border: 1px solid transparent; cursor: pointer;
++  color: var(--text);
++}
++.page-identity-icon:hover, .page-identity-icon[aria-expanded="true"] {
++  background: var(--hover); border-color: var(--border);
++}
++.page-identity-add {
++  background: transparent; border: 1px dashed var(--border); color: var(--muted);
++  border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer;
++}
++.page-identity-add:hover { background: var(--hover); color: var(--text); }
++.page-identity-picker {
++  position: absolute; top: 100%; left: 0; z-index: 20;
++  background: var(--raised); border: 1px solid var(--border); border-radius: 10px;
++  padding: 8px; display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px;
++  max-width: 280px;
++}
++.page-identity-picker button {
++  font-size: 18px; line-height: 1; padding: 6px; border-radius: 6px;
++  background: transparent; border: 1px solid transparent; cursor: pointer;
++}
++.page-identity-picker button:hover { background: var(--hover); border-color: var(--border); }
++.page-identity-picker .page-identity-remove {
++  grid-column: 1 / -1; font-size: 12px; color: var(--muted);
++  border-top: 1px solid var(--border); border-radius: 0; margin-top: 4px;
++  padding-top: 8px;
++}
++.page-identity-remove:hover { color: var(--red); }
++.page-identity-cover-actions { display: flex; gap: 8px; align-items: center; }
++.page-identity-cover-form {
++  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
++}
++.page-identity-cover-form input {
++  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
++  color: var(--text); padding: 4px 8px; font-size: 12px; min-width: 240px;
++}
++.page-identity-cover-form input:focus { outline: 1px solid var(--accent); }
++`;
++
++function isUrl(source: string): boolean {
++  return /^[a-z][a-z0-9+.-]*:/i.test(source);
++}
++
++export default function PageIdentity({
++  value,
++  onChange,
++  resolveCover,
++  noteKey,
++  disabled = false,
++}: {
++  /** Full note content (draft included); identity is read from its frontmatter. */
++  value: string;
++  /** Same value/onChange contract as the note editor. */
++  onChange: (next: string) => void;
++  /** Turn a vault-relative cover path into a display URL, or null if unknown. */
++  resolveCover?: (source: string) => string | null;
++  /** Stable note identity; transient edit state resets when it changes. */
++  noteKey?: string;
++  disabled?: boolean;
++}) {
++  const identity = parseIdentity(value);
++  const [pickerOpen, setPickerOpen] = useState(false);
++  const [coverFormOpen, setCoverFormOpen] = useState(false);
++  const [coverDraft, setCoverDraft] = useState("");
++  // A note switch must never carry a pending cover edit (or picker) into the
++  // new note, where submission would write it through the new value/onChange.
++  // Layout timing closes the window before paint.
++  useLayoutEffect(() => {
++    setPickerOpen(false);
++    setCoverFormOpen(false);
++    setCoverDraft("");
++  }, [noteKey]);
++
++  const cover = identity.cover;
++  const coverSrc = cover
++    ? isUrl(cover)
++      ? cover
++      : (resolveCover?.(cover) ?? null)
++    : null;
++
++  function setIcon(next: string | null) {
++    setPickerOpen(false);
++    onChange(updateIdentity(value, { icon: next }));
++  }
++
++  function setCover(next: string | null) {
++    setCoverFormOpen(false);
++    setCoverDraft("");
++    onChange(updateIdentity(value, { cover: next }));
++  }
++
++  return (
++    <div className="page-identity">
++      <style>{CSS}</style>
++      {cover !== undefined && (
++        <div className="page-identity-cover">
++          {coverSrc ? (
++            <img src={coverSrc} alt="Cover" />
++          ) : (
++            <span className="page-identity-cover-empty">
++              Cover unavailable: {cover}
++            </span>
++          )}
++        </div>
++      )}
++      <div className="page-identity-row">
++        {identity.icon !== undefined ? (
++          <button
++            type="button"
++            className="page-identity-icon"
++            aria-label="Page icon"
++            aria-expanded={pickerOpen}
++            disabled={disabled}
++            onClick={() => setPickerOpen((open) => !open)}
++          >
++            {identity.icon}
++          </button>
++        ) : (
++          <button
++            type="button"
++            className="page-identity-add"
++            aria-label="Add icon"
++            aria-expanded={pickerOpen}
++            disabled={disabled}
++            onClick={() => setPickerOpen((open) => !open)}
++          >
++            Add icon
++          </button>
++        )}
++        {pickerOpen && (
++          <div
++            className="page-identity-picker"
++            role="group"
++            aria-label="Choose a page icon"
++          >
++            {ICON_CHOICES.map((emoji) => (
++              <button
++                key={emoji}
++                type="button"
++                aria-label={emoji}
++                onClick={() => setIcon(emoji)}
++              >
++                {emoji}
++              </button>
++            ))}
++            {identity.icon !== undefined && (
++              <button
++                type="button"
++                className="page-identity-remove"
++                onClick={() => setIcon(null)}
++              >
++                Remove icon
++              </button>
++            )}
++          </div>
++        )}
++        {cover === undefined && !coverFormOpen && (
++          <button
++            type="button"
++            className="page-identity-add"
++            disabled={disabled}
++            onClick={() => setCoverFormOpen(true)}
++          >
++            Add cover
++          </button>
++        )}
++        {cover !== undefined && !coverFormOpen && (
++          <div className="page-identity-cover-actions">
++            <button
++              type="button"
++              className="page-identity-add"
++              disabled={disabled}
++              onClick={() => {
++                setCoverDraft(cover);
++                setCoverFormOpen(true);
++              }}
++            >
++              Change cover
++            </button>
++            <button
++              type="button"
++              className="page-identity-add"
++              disabled={disabled}
++              onClick={() => setCover(null)}
++            >
++              Remove cover
++            </button>
++          </div>
++        )}
++        {coverFormOpen && (
++          <form
++            className="page-identity-cover-form"
++            onSubmit={(event) => {
++              event.preventDefault();
++              setCover(coverDraft.trim());
++            }}
++          >
++            <label htmlFor="page-identity-cover-input">
++              Cover path or URL
++            </label>
++            <input
++              id="page-identity-cover-input"
++              value={coverDraft}
++              autoFocus
++              placeholder="covers/lib.png or https://…"
++              onChange={(event) => setCoverDraft(event.target.value)}
++            />
++            <button type="submit" className="page-identity-add">
++              Save cover
++            </button>
++            <button
++              type="button"
++              className="page-identity-add"
++              onClick={() => setCoverFormOpen(false)}
++            >
++              Cancel
++            </button>
++          </form>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/src/components/notes/decorations.ts b/src/components/notes/decorations.ts
+new file mode 100644
+index 0000000..d3a890e
+--- /dev/null
++++ b/src/components/notes/decorations.ts
+@@ -0,0 +1,428 @@
++import type { Range, Text } from "@codemirror/state";
++import { Facet } from "@codemirror/state";
++import {
++  Decoration,
++  EditorView,
++  ViewPlugin,
++  type DecorationSet,
++  type ViewUpdate,
++} from "@codemirror/view";
++import {
++  parser as markdownParser,
++  Autolink,
++  Strikethrough,
++  Table,
++  TaskList,
++} from "@lezer/markdown";
++import { unified } from "unified";
++import remarkGfm from "remark-gfm";
++import remarkParse from "remark-parse";
++import type { WorkspaceLinkSettings } from "../../../shared/types";
++import { resolveObsidianNotePath } from "../NotePreview";
++
++/**
++ * Live-preview decorations for the note editor (Notion-look visuals as
++ * overlay decorations over the raw text — the substrate is never rewritten).
++ *
++ * - Resolved note links (wikilinks and `.md` links) get
++ *   `note-cm__wikilink--resolved` with `data-wikilink-path` set to the path
++ *   `resolveObsidianNotePath` returns; unresolved links get
++ *   `note-cm__wikilink--unresolved` and no path attribute. Resolution follows
++ *   the documented contract in `NotePreview.tsx` verbatim, including the
++ *   `null` format mode (link settings unknown → unqualified links stay inert).
++ * - Markdown marks (`**`, `[[`, `]]`, backticks, `#`, link punctuation, URLs
++ *   and hidden alias targets) get `note-cm__syntax` (≈40% opacity), except on
++ *   the cursor's line where the raw source stays fully visible.
++ * - Headings get `note-cm__heading` (chrome) with `data-heading-level`.
++ * - Frontmatter gets no decorations at all.
++ *
++ * `buildDecorations` is pure: same inputs, same `DecorationSet`. The
++ * `ViewPlugin` below re-runs it on document and selection changes (syntax
++ * dimming depends on the cursor line).
++ */
++
++const noteParser = markdownParser.configure([
++  Autolink,
++  Strikethrough,
++  Table,
++  TaskList,
++]);
++
++/** CSS classes produced here; defined in `src/styles.css`. */
++export const NOTE_CM_CLASSES = {
++  wikilinkResolved: "note-cm__wikilink--resolved",
++  wikilinkUnresolved: "note-cm__wikilink--unresolved",
++  syntax: "note-cm__syntax",
++  heading: "note-cm__heading",
++} as const;
++
++export type DecorationContext = {
++  /**
++   * Workspace-relative paths of the caller's actual note files. Resolution
++   * never guesses: a link only resolves against this list.
++   */
++  notes?: readonly string[];
++  /** Workspace-relative path of the note being edited. */
++  currentPath?: string;
++  /**
++   * Document offset of the cursor (e.g. `state.selection.main.head`). Syntax
++   * marks intersecting the cursor's line are left undimmed; omitted means no
++   * active line and every mark is dimmed.
++   */
++  cursorPos?: number | null;
++};
++
++const syntaxDecoration = Decoration.mark({ class: NOTE_CM_CLASSES.syntax });
++
++function headingDecoration(level: number): Decoration {
++  return Decoration.mark({
++    class: NOTE_CM_CLASSES.heading,
++    attributes: { "data-heading-level": String(level) },
++  });
++}
++
++function wikilinkDecoration(resolved: string | null): Decoration {
++  return resolved
++    ? Decoration.mark({
++        class: NOTE_CM_CLASSES.wikilinkResolved,
++        attributes: { "data-wikilink-path": resolved },
++      })
++    : Decoration.mark({ class: NOTE_CM_CLASSES.wikilinkUnresolved });
++}
++
++/** Leading YAML frontmatter block, or null when absent/unterminated. */
++function frontmatterRange(doc: Text): { from: number; to: number } | null {
++  const first = doc.line(1).text.replace(/^\uFEFF/, "").trim();
++  if (first !== "---") return null;
++  for (let n = 2; n <= doc.lines; n++) {
++    const line = doc.line(n);
++    const text = line.text.trim();
++    if (text === "---" || text === "...") return { from: 0, to: line.to };
++  }
++  return null;
++}
++
++type Span = { from: number; to: number };
++
++type WikiLinkMatch = Span & {
++  /** `[[` mark. */
++  open: Span;
++  /** `]]` mark. */
++  close: Span;
++  /** `|` mark, when an alias is present. */
++  pipe: Span | null;
++  /** Hidden target text before `|`, when an alias is present. */
++  hidden: Span | null;
++  target: string;
++  heading: string;
++};
++
++function isEscaped(text: string, index: number): boolean {
++  let backslashes = 0;
++  for (let k = index - 1; k >= 0 && text[k] !== "\n"; k--) {
++    if (text[k] === "\\") backslashes += 1;
++    else break;
++  }
++  return backslashes % 2 === 1;
++}
++
++/**
++ * Spans where wikilink-looking text must stay untouched, derived from the
++ * SAME parser stack the preview renders with (`unified` + `remark-parse` +
++ * `remark-gfm`): link/image nodes and reference links (their labels render
++ * literal), code and HTML (never transformed), and link reference
++ * definitions (consumed by the parser, never rendered). remark is the
++ * authority wherever lezer and remark disagree — `[x]()` and `[x]( )` are
++ * links with empty destinations, while `[x](not a valid destination)` and
++ * `[x](not\ valid)` are ordinary text. Node offsets map straight onto the
++ * document offsets, so no line re-mapping is needed.
++ */
++const PROTECTED_MD_NODES = new Set([
++  "link",
++  "linkReference",
++  "image",
++  "imageReference",
++  "code",
++  "inlineCode",
++  "html",
++  "definition",
++]);
++
++const mdProcessor = unified().use(remarkParse).use(remarkGfm);
++
++type MdNode = {
++  type: string;
++  position?: { start?: { offset?: number }; end?: { offset?: number } };
++  children?: MdNode[];
++};
++
++function findProtectedSpans(text: string): Span[] {
++  const spans: Span[] = [];
++  const walk = (node: MdNode): void => {
++    const start = node.position?.start?.offset;
++    const end = node.position?.end?.offset;
++    if (PROTECTED_MD_NODES.has(node.type)) {
++      if (typeof start === "number" && typeof end === "number" && end > start) {
++        spans.push({ from: start, to: end });
++      }
++      return;
++    }
++    for (const child of node.children ?? []) walk(child);
++  };
++  walk(mdProcessor.parse(text) as unknown as MdNode);
++  return spans;
++}
++/**
++ * Scan raw text for `[[target#heading|alias]]` spans. Spans protected by the
++ * preview's parser (code, HTML, link labels) are excluded so literal text
++ * stays literal.
++ */
++function findWikiLinks(text: string, excluded: readonly Span[]): WikiLinkMatch[] {
++  const out: WikiLinkMatch[] = [];
++  let cursor = 0;
++  while (cursor < text.length) {
++    const open = text.indexOf("[[", cursor);
++    if (open === -1) break;
++    if (isEscaped(text, open)) {
++      cursor = open + 2;
++      continue;
++    }
++    const close = text.indexOf("]]", open + 2);
++    if (close === -1) break;
++    const inner = text.slice(open + 2, close);
++    const from = open;
++    const to = close + 2;
++    cursor = open + 2;
++    if (!inner || inner.length > 512 || /[\n\r[\]]/.test(inner)) continue;
++    if (excluded.some((r) => from < r.to && to > r.from)) {
++      cursor = close + 2;
++      continue;
++    }
++    const pipeIndex = inner.indexOf("|");
++    const targetPart = (pipeIndex === -1 ? inner : inner.slice(0, pipeIndex)).trim();
++    const hashIndex = targetPart.indexOf("#");
++    const target = (
++      hashIndex === -1 ? targetPart : targetPart.slice(0, hashIndex)
++    ).trim();
++    const heading =
++      hashIndex === -1 ? "" : targetPart.slice(hashIndex + 1).trim();
++    if (!target && !heading) continue;
++    out.push({
++      from,
++      to,
++      open: { from, to: open + 2 },
++      close: { from: close, to },
++      pipe:
++        pipeIndex === -1
++          ? null
++          : { from: open + 2 + pipeIndex, to: open + 2 + pipeIndex + 1 },
++      hidden:
++        pipeIndex === -1
++          ? null
++          : { from: open + 2, to: open + 2 + pipeIndex },
++      target,
++      heading,
++    });
++    cursor = close + 2;
++  }
++  return out;
++}
++
++const MARK_NODES = new Set([
++  "EmphasisMark",
++  "HeaderMark",
++  "CodeMark",
++  "StrikethroughMark",
++  "LinkMark",
++]);
++const HEADING_LEVEL = /^ATXHeading([1-6])$|^SetextHeading([1-2])$/;
++
++const NOTE_LINK = /\.(md|markdown)$/i;
++
++export function buildDecorations(
++  doc: Text,
++  linkSettings: WorkspaceLinkSettings | null,
++  context: DecorationContext = {},
++): DecorationSet {
++  const text = doc.toString();
++  const frontmatter = frontmatterRange(doc);
++  const inFrontmatter = (span: Span): boolean =>
++    frontmatter !== null && span.from < frontmatter.to && span.to > 0;
++  const cursorLine =
++    typeof context.cursorPos === "number"
++      ? doc.lineAt(Math.max(0, Math.min(context.cursorPos, doc.length))).number
++      : null;
++  const notes = context.notes ?? [];
++  const currentPath = context.currentPath;
++
++  const tree = noteParser.parse(text);
++
++  // Wikilink-looking text stays untouched inside code/HTML and inside any
++  // link the preview's own parser recognizes — labels, URLs, alts and
++  // definitions render literal there (`NotePreview.tsx` `walkTree` never
++  // rewrites text inside a link). remark is the link authority: it is the
++  // exact stack the preview renders with.
++  const wikilinks = findWikiLinks(text, findProtectedSpans(text));
++  const insideWikilink = (span: Span): boolean =>
++    wikilinks.some((w) => span.from >= w.from && span.to <= w.to);
++
++  const ranges: Range<Decoration>[] = [];
++
++  const addSyntax = (span: Span): void => {
++    if (span.to <= span.from || inFrontmatter(span)) return;
++    if (cursorLine !== null) {
++      // Hidden on the cursor line: the raw source stays visible there.
++      const first = doc.lineAt(span.from).number;
++      const last = doc.lineAt(span.to - 1).number;
++      if (first <= cursorLine && cursorLine <= last) return;
++    }
++    ranges.push(syntaxDecoration.range(span.from, span.to));
++  };
++
++  // Wikilinks: the whole span is the link; the `[[`, `]]`, `|` marks and any
++  // hidden target text (aliased links) are dimmed source syntax.
++  for (const link of wikilinks) {
++    if (inFrontmatter(link)) continue;
++    const resolved = link.target
++      ? resolveObsidianNotePath(link.target, notes, currentPath, linkSettings)
++      : // `[[#heading]]` is a local anchor on the note being edited.
++        (currentPath ?? null);
++    ranges.push(wikilinkDecoration(resolved).range(link.from, link.to));
++    addSyntax(link.open);
++    addSyntax(link.close);
++    if (link.pipe) addSyntax(link.pipe);
++    if (link.hidden) addSyntax(link.hidden);
++  }
++
++  // Pass 2: the lezer markdown tree walk.
++  tree.iterate({
++    enter(node): boolean | void {
++      const span = { from: node.from, to: node.to };
++      // Frontmatter parses as thematic breaks / setext headings; skip it
++      // entirely so it gets no decorations. A node fully inside the block is
++      // pruned; one straddling the boundary (the document root) just emits
++      // nothing itself while its outside children still decorate.
++      if (
++        frontmatter !== null &&
++        span.from >= frontmatter.from &&
++        span.to <= frontmatter.to
++      ) {
++        return false;
++      }
++      // Inside a wikilink everything is handled by the scan above (the parser
++      // reads `[[Alpha]]` as a plain-text `[` around a shortcut link).
++      if (insideWikilink(span)) return false;
++      if (inFrontmatter(span)) return;
++
++      const heading = HEADING_LEVEL.exec(node.name);
++      if (heading) {
++        ranges.push(
++          headingDecoration(Number(heading[1] ?? heading[2])).range(
++            span.from,
++            span.to,
++          ),
++        );
++        return;
++      }
++
++      if (node.name === "Link") {
++        const url = node.node.getChild("URL");
++        const href = url ? text.slice(url.from, url.to) : "";
++        const localTarget = href.split("#")[0].split("?")[0];
++        if (NOTE_LINK.test(localTarget)) {
++          const resolved = resolveObsidianNotePath(
++            localTarget,
++            notes,
++            currentPath,
++            linkSettings,
++          );
++          ranges.push(wikilinkDecoration(resolved).range(span.from, span.to));
++        }
++        return;
++      }
++
++      if (node.name === "LinkMark") {
++        // Brackets of a bare `[text]` shortcut node are literal text: lezer
++        // fabricates those nodes inside `[[wikilinks]]` and link labels
++        // alike, and the preview renders them literally (no URL/Ref → no
++        // link). Real links keep their marks dimmed.
++        const parent = node.node.parent;
++        const bare =
++          parent !== null &&
++          parent.name === "Link" &&
++          parent.getChild("URL") === null &&
++          parent.getChild("Ref") === null;
++        if (!bare) addSyntax(span);
++        return;
++      }
++
++      if (MARK_NODES.has(node.name) || node.name === "URL") addSyntax(span);
++    },
++  });
++
++  return Decoration.set(ranges, true);
++}
++
++/**
++ * Editor-side link context. The facet carries the caller's link settings and
++ * note list into the decoration plugin; without a provider the plugin builds
++ * decorations with `null` settings and an empty note list (the documented
++ * "format unknown" mode: every link stays inert until real data arrives).
++ */
++export type NoteDecorationConfig = {
++  linkSettings: WorkspaceLinkSettings | null;
++  notes: readonly string[];
++  currentPath?: string;
++};
++
++const DEFAULT_NOTE_DECORATION_CONFIG: NoteDecorationConfig = {
++  linkSettings: null,
++  notes: [],
++};
++
++export const noteDecorationContext = Facet.define<
++  NoteDecorationConfig,
++  NoteDecorationConfig
++>({
++  combine: (values) => values[0] ?? DEFAULT_NOTE_DECORATION_CONFIG,
++});
++
++class NoteDecorationPlugin {
++  decorations: DecorationSet;
++
++  constructor(view: EditorView) {
++    this.decorations = this.build(view);
++  }
++
++  update(update: ViewUpdate): void {
++    // Syntax dimming follows the cursor line, so selection changes rebuild
++    // too; a compartment reconfiguration of `noteDecorationContext` changes
++    // the facet value (fresh object per configuration) without touching the
++    // document, so compare the values explicitly or the decorations go stale.
++    const contextChanged =
++      update.startState.facet(noteDecorationContext) !==
++      update.state.facet(noteDecorationContext);
++    if (
++      update.docChanged ||
++      update.selectionSet ||
++      update.viewportChanged ||
++      contextChanged
++    ) {
++      this.decorations = this.build(update.view);
++    }
++  }
++
++  build(view: EditorView): DecorationSet {
++    const config = view.state.facet(noteDecorationContext);
++    return buildDecorations(view.state.doc, config.linkSettings, {
++      notes: config.notes,
++      currentPath: config.currentPath,
++      cursorPos: view.state.selection.main.head,
++    });
++  }
++}
++
++/** Mount point for the note editor's live-preview decorations. */
++export const noteDecorations = ViewPlugin.fromClass(NoteDecorationPlugin, {
++  decorations: (plugin) => plugin.decorations,
++});
+diff --git a/src/components/notes/pageIdentity.ts b/src/components/notes/pageIdentity.ts
+new file mode 100644
+index 0000000..2921e24
+--- /dev/null
++++ b/src/components/notes/pageIdentity.ts
+@@ -0,0 +1,221 @@
++/**
++ * Pure frontmatter identity reader/writer for the page icon and cover.
++ *
++ * Only two flat keys are touched (`icon:`, `cover:`) inside the leading
++ * frontmatter block; no YAML dependency. Every write is byte-exact outside
++ * the one line or insertion point it changes, and the document's newline
++ * convention (LF vs CRLF) is preserved.
++ */
++
++export type NoteIdentity = {
++  icon?: string;
++  cover?: string;
++  /** Index where the body starts (after the closing `---` line), or 0. */
++  bodyStart: number;
++};
++
++/**
++ * `undefined` leaves a key alone, a string sets it, and `null` (or an empty
++ * string) removes the key line from the frontmatter block.
++ */
++export type IdentityPatch = {
++  icon?: string | null;
++  cover?: string | null;
++};
++
++const OPEN = "---";
++
++/** BOM is kept first but never counted as frontmatter content. */
++function bomLength(content: string): number {
++  return content.startsWith("\uFEFF") ? 1 : 0;
++}
++
++/** Index of the current line's terminator (or end of content). */
++function lineEnd(content: string, pos: number): number {
++  const nl = content.indexOf("\n", pos);
++  if (nl === -1) return content.length;
++  return content[nl - 1] === "\r" ? nl - 1 : nl;
++}
++
++/** Index just past the newline at `at` (which may already be content end). */
++function skipNewline(content: string, at: number): number {
++  if (content[at] === "\r" && content[at + 1] === "\n") return at + 2;
++  if (content[at] === "\n" || content[at] === "\r") return at + 1;
++  return at;
++}
++
++/**
++ * End of the leading frontmatter block: just past the closing `---` line's
++ * newline. Null when the document has no well-formed frontmatter block.
++ */
++function frontmatterEnd(content: string): number | null {
++  const start = bomLength(content);
++  if (!content.startsWith(OPEN, start)) return null;
++  const afterOpen = start + OPEN.length;
++  const tail = content[afterOpen];
++  if (tail !== undefined && tail !== "\n" && tail !== "\r") return null;
++  let pos = skipNewline(content, afterOpen);
++  while (pos < content.length) {
++    const end = lineEnd(content, pos);
++    const next = skipNewline(content, end);
++    if (content.slice(pos, end) === OPEN) return next;
++    if (next === pos) return null;
++    pos = next;
++  }
++  return null;
++}
++
++/** Start index of the closing `---` line inside a known block. */
++function closingLineStart(content: string, end: number): number {
++  const start = bomLength(content);
++  let pos = skipNewline(content, lineEnd(content, start));
++  while (pos < end) {
++    const stop = lineEnd(content, pos);
++    if (content.slice(pos, stop) === OPEN) return pos;
++    const next = skipNewline(content, stop);
++    if (next === pos) return pos;
++    pos = next;
++  }
++  return pos;
++}
++
++/** Value of one top-level flat key inside the frontmatter, quotes decoded. */
++function readKey(block: string, key: string): string | undefined {
++  // Top-level keys only: an indented `icon:` under e.g. `metadata:` is
++  // nested data belonging to another tool and is never page identity.
++  const match = block.match(new RegExp("^" + key + "[ \\t]*:[ \\t]*(.*)$", "m"));
++  if (!match) return undefined;
++  const value = decodeScalar(match[1]);
++  return value === "" ? undefined : value;
++}
++
++/**
++ * Decode a supported quoted scalar symmetrically with `formatValue`:
++ * YAML double-quoted (JSON-compatible escapes) and single-quoted (`''`).
++ */
++function decodeScalar(raw: string): string {
++  const value = raw.trim();
++  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
++    try {
++      return JSON.parse(value) as string;
++    } catch {
++      return value.slice(1, -1);
++    }
++  }
++  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
++    return value.slice(1, -1).replace(/''/g, "'");
++  }
++  return value;
++}
++
++export function parseIdentity(content: string): NoteIdentity {
++  const end = frontmatterEnd(content);
++  if (end === null) return { bodyStart: 0 };
++  const block = content.slice(bomLength(content), end);
++  const icon = readKey(block, "icon");
++  const cover = readKey(block, "cover");
++  return {
++    ...(icon !== undefined ? { icon } : {}),
++    ...(cover !== undefined ? { cover } : {}),
++    bodyStart: end,
++  };
++}
++
++/** One-line values only: a newline would corrupt the flat frontmatter. */
++function normalizeValue(
++  value: string | null | undefined,
++): string | null | undefined {
++  if (value === undefined) return undefined;
++  if (value === null) return null;
++  if (/[\r\n]/.test(value)) {
++    throw new Error("Page icon and cover values must fit on one line");
++  }
++  const trimmed = value.trim();
++  return trimmed === "" ? null : trimmed;
++}
++
++/**
++ * Quote a value whenever a plain YAML scalar would be ambiguous, invalid or
++ * truncated: indicators at the start (`[cover].png` would parse as a flow
++ * sequence), a colon followed by whitespace (`notes: draft` splits into a
++ * nested pair) or ending the value (`https://example.com/a:` looks like a
++ * key), whitespace before `#` (comment), edge whitespace, or bare scalars
++ * that YAML would type as something other than a string. JSON.stringify
++ * produces a YAML-compatible double-quoted scalar that `decodeScalar`
++ * round-trips.
++ */
++function formatValue(value: string): string {
++  const risky =
++    /^\s|\s$/.test(value) ||
++    /^[-?:,[\]{}#&*!|>'"%@`]/.test(value) ||
++    /:\s|:\s*$|\s#/.test(value) ||
++    /^(true|false|null|yes|no|on|off|~)$/i.test(value) ||
++    /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(value);
++  return risky ? JSON.stringify(value) : value;
++}
++
++function documentNewline(content: string): string {
++  return content.includes("\r\n") ? "\r\n" : "\n";
++}
++
++function writeKeyLine(key: string, value: string): string {
++  return key + ": " + formatValue(value);
++}
++
++/**
++ * Write identity keys into the frontmatter, creating the block when absent.
++ * Everything outside the touched line or insertion point stays byte-identical.
++ */
++export function updateIdentity(content: string, patch: IdentityPatch): string {
++  const entries: [string, string | null | undefined][] = [
++    ["icon", normalizeValue(patch.icon)],
++    ["cover", normalizeValue(patch.cover)],
++  ];
++  let out = content;
++  for (const [key, value] of entries) {
++    if (value === undefined) continue;
++    out = applyKey(out, key, value);
++  }
++  return out;
++}
++
++function applyKey(content: string, key: string, value: string | null): string {
++  const end = frontmatterEnd(content);
++  if (end === null) {
++    if (value === null) return content;
++    // Create the block after any BOM, ahead of the untouched body.
++    const start = bomLength(content);
++    const nl = documentNewline(content);
++    const block = OPEN + nl + writeKeyLine(key, value) + nl + OPEN + nl;
++    return content.slice(0, start) + block + content.slice(start);
++  }
++  const start = bomLength(content);
++  const block = content.slice(start, end);
++  // Top-level keys only: never touch an indented nested `icon:`/`cover:`.
++  const line = new RegExp("^" + key + "[ \\t]*:[ \\t]*.*$", "m").exec(block);
++  if (line) {
++    const lineStart = start + line.index;
++    const stop = lineEnd(content, lineStart);
++    if (value === null) {
++      // Remove the whole line, its newline included.
++      return (
++        content.slice(0, lineStart) + content.slice(skipNewline(content, stop))
++      );
++    }
++    return (
++      content.slice(0, lineStart) +
++      writeKeyLine(key, value) +
++      content.slice(stop)
++    );
++  }
++  if (value === null) return content;
++  // Insert as the last frontmatter line, before the closing `---`.
++  const closing = closingLineStart(content, end);
++  const nl = documentNewline(content);
++  return (
++    content.slice(0, closing) +
++    writeKeyLine(key, value) +
++    nl +
++    content.slice(closing)
++  );
++}
+diff --git a/src/styles.css b/src/styles.css
+index a285921..8533fc4 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -776,6 +776,35 @@
+   .markdown-editor:focus-visible {
+     outline-offset: -4px;
+   }
++  /* Live-preview decorations for the note editor (src/components/notes/
++     decorations.ts). Violet (--link) marks resolved connections; raw source
++     syntax dims to ~40%; frontmatter stays undecorated. */
++  .note-cm__wikilink--resolved {
++    color: var(--link);
++  }
++  .note-cm__wikilink--unresolved {
++    color: var(--muted);
++    text-decoration: underline dotted;
++  }
++  .note-cm__heading {
++    color: var(--text);
++    font-weight: 700;
++  }
++  .note-cm__heading[data-heading-level="1"] {
++    font-size: 1.75em;
++  }
++  .note-cm__heading[data-heading-level="2"] {
++    font-size: 1.45em;
++  }
++  .note-cm__heading[data-heading-level="3"] {
++    font-size: 1.2em;
++  }
++  /* Last of the note-cm rules so dimming wins over link/heading color on
++     overlapping marks (same specificity, source order decides). */
++  .note-cm__syntax {
++    color: var(--muted);
++    opacity: 0.4;
++  }
+   .note-preview {
+     padding: 28px;
+     flex: 1;
+diff --git a/tests/backlinks-api.test.ts b/tests/backlinks-api.test.ts
+new file mode 100644
+index 0000000..5b0f5de
+--- /dev/null
++++ b/tests/backlinks-api.test.ts
+@@ -0,0 +1,513 @@
++/**
++ * Task 8: server backlink index + GET /api/backlinks.
++ *
++ * Pins the index contract: 1-based `line`, one-line `context`, alias links
++ * resolved through the Obsidian contract, name-based unlinked mentions that
++ * never overlap code or link source, and `{ linked: [], unlinked: [] }` for
++ * an unknown path (not 404).
++ */
++import { afterEach, beforeEach, describe, expect, test } from "vitest";
++import type { Server } from "node:http";
++import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { createApp } from "../server/app.js";
++import {
++  buildBacklinkIndex,
++  resolveObsidianNotePath as serverResolve,
++} from "../server/links.js";
++import { resolveObsidianNotePath as previewResolve } from "../src/components/NotePreview";
++import type { BacklinksResult, WorkspaceLinkSettings } from "../shared/types.js";
++
++const SCRATCH = process.env.TMPDIR ?? tmpdir();
++
++const SHORT: WorkspaceLinkSettings = {
++  workspaceId: "x-canonical",
++  useMarkdownLinks: false,
++  newLinkFormat: "shortest",
++  source: "obsidian",
++  detail: "test fixture",
++};
++const ABSOLUTE: WorkspaceLinkSettings = {
++  ...SHORT,
++  newLinkFormat: "absolute",
++};
++const RELATIVE: WorkspaceLinkSettings = {
++  ...SHORT,
++  newLinkFormat: "relative",
++};
++
++/* ------------------------------------------------------------------ *
++ * The index resolves links exactly like the reader (NotePreview).
++ * ------------------------------------------------------------------ */
++
++type ResolutionCase = {
++  target: string;
++  notes: string[];
++  from?: string;
++  format?: "shortest" | "relative" | "absolute" | { newLinkFormat: "shortest" | "relative" | "absolute" } | null;
++  expected: string | null;
++};
++
++const resolutionBattery: ResolutionCase[] = [
++  // Bare unique basename resolves.
++  { target: "Beta", notes: ["Beta.md", "Other.md"], from: "Other.md", format: "shortest", expected: "Beta.md" },
++  // Bare target with a duplicate basename is never guessed.
++  { target: "Beta", notes: ["Beta.md", "Archive/Beta.md"], from: "Other.md", format: "shortest", expected: null },
++  // Vault-root format reads a bare target as vault-root, duplicates and all.
++  { target: "Beta", notes: ["Beta.md", "Archive/Beta.md"], from: "Other.md", format: "absolute", expected: "Beta.md" },
++  // Source-relative format reads a bare target from the source directory.
++  { target: "Beta", notes: ["Beta.md", "Archive/Beta.md"], from: "Archive/Note.md", format: "relative", expected: "Archive/Beta.md" },
++  // Path-qualified targets resolve to the exact note.
++  { target: "Archive/Beta", notes: ["Beta.md", "Archive/Beta.md"], from: "Note.md", format: "shortest", expected: "Archive/Beta.md" },
++  { target: "./Beta", notes: ["Beta.md", "Archive/Beta.md"], from: "Archive/Note.md", format: "shortest", expected: "Archive/Beta.md" },
++  { target: "../Beta", notes: ["Beta.md", "Archive/Beta.md"], from: "Archive/Note.md", format: "shortest", expected: "Beta.md" },
++  // Traversal that would escape the workspace root is rejected.
++  { target: "../Escape", notes: ["Escape.md"], from: "Note.md", format: "shortest", expected: null },
++  // Unique path suffix resolves even without the full path.
++  { target: "Plan", notes: ["Projects/Alpha/Plan.md"], from: "Note.md", format: "shortest", expected: "Projects/Alpha/Plan.md" },
++  // Case-insensitive matches must be unique.
++  { target: "plan", notes: ["Projects/Alpha/Plan.md"], from: "Note.md", format: "shortest", expected: "Projects/Alpha/Plan.md" },
++  { target: "Plan", notes: ["Projects/Alpha/Plan.md", "Old/Plan.md"], from: "Note.md", format: "shortest", expected: null },
++  // { newLinkFormat } objects carry the same meaning as the bare format.
++  { target: "Beta", notes: ["Beta.md"], from: "Note.md", format: { newLinkFormat: "relative" }, expected: "Beta.md" },
++  { target: "Beta", notes: ["Beta.md"], from: "Sub/Note.md", format: "relative", expected: null },
++  // Legacy no-settings mode stays conservative; unknown format stays inert.
++  { target: "Beta", notes: ["Beta.md"], from: undefined, format: undefined, expected: "Beta.md" },
++  { target: "Beta", notes: ["Beta.md", "Archive/Beta.md"], from: undefined, format: null, expected: null },
++  { target: "Beta", notes: ["Beta.md"], from: "Note.md", format: null, expected: null },
++  // Unsafe and empty targets never resolve.
++  { target: "bad\\target", notes: ["bad\\target.md"], from: "Note.md", format: "shortest", expected: null },
++  { target: "", notes: ["Beta.md"], from: "Note.md", format: "shortest", expected: null },
++  { target: "Nope", notes: ["Beta.md"], from: "Note.md", format: "shortest", expected: null },
++  // Explicit .md spellings match the same contract.
++  { target: "Beta.md", notes: ["Beta.md"], from: "Note.md", format: "absolute", expected: "Beta.md" },
++  { target: "Beta.md", notes: ["Beta.md", "Archive/Beta.md"], from: "Note.md", format: "shortest", expected: null },
++  // Qualified shortest-unique suffixes resolve among duplicate basenames.
++  {
++    target: "Alpha/Plan",
++    notes: ["A/Alpha/Plan.md", "B/Plan.md", "C/Plan.md"],
++    from: "Note.md",
++    format: "shortest",
++    expected: "A/Alpha/Plan.md",
++  },
++  {
++    target: "Alpha/Plan",
++    notes: ["A/Alpha/Plan.md", "B/Plan.md", "C/Plan.md"],
++    from: "Sub/Note.md",
++    format: "absolute",
++    // Vault-root format means vault-root: no suffix fallback.
++    expected: null,
++  },
++];
++
++test("the server link resolver matches resolveObsidianNotePath exactly", () => {
++  for (const c of resolutionBattery) {
++    const server = serverResolve(c.target, c.notes, c.from, c.format);
++    const preview = previewResolve(c.target, c.notes, c.from, c.format);
++    expect(
++      server,
++      `server/links.ts drifted from NotePreview for ${JSON.stringify(c)}`,
++    ).toBe(preview);
++    expect(server, `unexpected resolution for ${JSON.stringify(c)}`).toBe(
++      c.expected,
++    );
++  }
++});
++
++/* ------------------------------------------------------------------ *
++ * Pure index builder
++ * ------------------------------------------------------------------ */
++
++const PROSE_FILES = [
++  {
++    path: "Alpha.md",
++    content: [
++      "# Alpha",
++      "",
++      "Leads to [[Beta|the beta note]] every time.",
++      "",
++      "Plain Beta in prose.",
++      "",
++      "```",
++      "Beta in a fence",
++      "```",
++      "",
++      "Inline `Beta` code stays literal.",
++      "",
++    ].join("\n"),
++  },
++  {
++    path: "Beta.md",
++    content: "# Beta\n\nBeta recurs in prose.\n",
++  },
++  {
++    path: "Archive/Beta.md",
++    content: "# Archived\n\nOlder copy.\n",
++  },
++  {
++    path: "Gamma.md",
++    content:
++      "See [the beta note](Beta.md) and [site](https://example.com/Beta.md) and [top](#beta).\n",
++  },
++];
++
++test("buildBacklinkIndex classifies linked and unlinked mentions outside code", () => {
++  const index = buildBacklinkIndex(PROSE_FILES, ABSOLUTE);
++  expect(index.get("Beta.md")).toEqual({
++    linked: [
++      {
++        source: "Alpha.md",
++        line: 3,
++        context: "Leads to [[Beta|the beta note]] every time.",
++      },
++      {
++        source: "Gamma.md",
++        line: 1,
++        context:
++          "See [the beta note](Beta.md) and [site](https://example.com/Beta.md) and [top](#beta).",
++      },
++    ],
++    unlinked: [
++      { source: "Alpha.md", line: 5, context: "Plain Beta in prose." },
++    ],
++  });
++  // Unlinked mentions are name-based: the nested duplicate basename shares
++  // them, including the root note's own name text (its file alone is not a
++  // source for itself).
++  expect(index.get("Archive/Beta.md")).toEqual({
++    linked: [],
++    unlinked: [
++      { source: "Alpha.md", line: 5, context: "Plain Beta in prose." },
++      { source: "Beta.md", line: 1, context: "# Beta" },
++      { source: "Beta.md", line: 3, context: "Beta recurs in prose." },
++    ],
++  });
++  expect(index.get("Gamma.md")).toEqual({ linked: [], unlinked: [] });
++});
++
++test("a bare link with a duplicate basename stays unlinked in shortest mode", () => {
++  const index = buildBacklinkIndex(PROSE_FILES, SHORT);
++  expect(index.get("Beta.md")?.linked).toEqual([]);
++  expect(index.get("Archive/Beta.md")?.linked).toEqual([]);
++  // The unlinked prose mention is untouched by link-format ambiguity.
++  expect(index.get("Beta.md")?.unlinked).toEqual([
++    { source: "Alpha.md", line: 5, context: "Plain Beta in prose." },
++  ]);
++});
++
++test("buildBacklinkIndex keys every file and stays pure", () => {
++  const index = buildBacklinkIndex(PROSE_FILES, ABSOLUTE);
++  expect([...index.keys()].sort()).toEqual(
++    PROSE_FILES.map((f) => f.path).sort(),
++  );
++  const again = buildBacklinkIndex(PROSE_FILES, ABSOLUTE);
++  expect([...again.entries()]).toEqual([...index.entries()]);
++});
++
++test("keeps listed-but-unreadable paths in the resolution namespace", () => {
++  const longPath = `Archive/${"x".repeat(250)}/Beta.md`;
++  const files = [
++    { path: "Note.md", content: "See [[Beta]] here.\n" },
++    { path: "Beta.md", content: "# Beta\n\nBody.\n" },
++    { path: longPath, content: null },
++  ];
++  // The bare target stays ambiguous: the unreadable duplicate still counts.
++  const shortest = buildBacklinkIndex(files, SHORT);
++  expect(shortest.get("Beta.md")).toEqual({ linked: [], unlinked: [] });
++  expect(shortest.get(longPath)?.linked).toEqual([]);
++  expect(shortest.get("Note.md")).toEqual({ linked: [], unlinked: [] });
++  // The vault-root format selects exactly the root note.
++  const absolute = buildBacklinkIndex(files, ABSOLUTE);
++  expect(absolute.get("Beta.md")?.linked).toEqual([
++    { source: "Note.md", line: 1, context: "See [[Beta]] here." },
++  ]);
++});
++
++test("derives links, references and code boundaries from the Markdown tree", () => {
++  const files = [
++    { path: "Beta.md", content: "# Beta\n\nBody.\n" },
++    { path: "Beta(v2).md", content: "Second edition.\n" },
++    { path: "Ref.md", content: "See [label][b] in prose.\n\n[b]: Beta.md\n" },
++    { path: "Paren.md", content: "Link: [x](Beta(v2).md) form.\n" },
++    { path: "Indented.md", content: "Prose.\n\n    [[Beta]]\n" },
++  ];
++  const index = buildBacklinkIndex(files, SHORT);
++  // Reference links count at their rendered site; the definition line is
++  // link machinery, not a plain-text mention of "Beta".
++  expect(index.get("Beta.md")).toEqual({
++    linked: [
++      { source: "Ref.md", line: 1, context: "See [label][b] in prose." },
++    ],
++    unlinked: [],
++  });
++  // Balanced parentheses in a destination are a real link.
++  expect(index.get("Beta(v2).md")?.linked).toEqual([
++    { source: "Paren.md", line: 1, context: "Link: [x](Beta(v2).md) form." },
++  ]);
++  // Four-space indentation is code to the reader, so never a link.
++  expect(index.get("Beta.md")?.linked).not.toContainEqual(
++    expect.objectContaining({ source: "Indented.md" }),
++  );
++});
++
++test("resolves heading destinations, anchors and qualified suffixes per the reader", () => {
++  const files = [
++    { path: "Beta.md", content: "# Beta\n" },
++    { path: "A/Alpha/Plan.md", content: "Alpha plan.\n" },
++    { path: "B/Plan.md", content: "B plan.\n" },
++    { path: "C/Plan.md", content: "C plan.\n" },
++    {
++      path: "Forms.md",
++      content:
++        [
++          "One [[Beta#Heading|alias]] here.",
++          "Two [s](Beta.md#Section) there.",
++          "Three [top](#beta) local.",
++          "Four [[#Local]] only.",
++          "Five [[Alpha/Plan]] suffix.",
++        ].join("\n") + "\n",
++    },
++  ];
++  const index = buildBacklinkIndex(files, SHORT);
++  // Wikilink and Markdown heading destinations resolve to the note;
++  // local-only anchors (`[top](#beta)`, `[[#Local]]`) never do.
++  expect(index.get("Beta.md")?.linked).toEqual([
++    { source: "Forms.md", line: 1, context: "One [[Beta#Heading|alias]] here." },
++    { source: "Forms.md", line: 2, context: "Two [s](Beta.md#Section) there." },
++  ]);
++  expect(index.get("Beta.md")?.unlinked).toEqual([]);
++  // A qualified shortest-unique suffix picks exactly one duplicate basename.
++  expect(index.get("A/Alpha/Plan.md")?.linked).toEqual([
++    { source: "Forms.md", line: 5, context: "Five [[Alpha/Plan]] suffix." },
++  ]);
++  // Unlinked mentions stay name-based: each namesake sees the others' name
++  // text (only a note's own file is excluded).
++  expect(index.get("B/Plan.md")).toEqual({
++    linked: [],
++    unlinked: [
++      { source: "A/Alpha/Plan.md", line: 1, context: "Alpha plan." },
++      { source: "C/Plan.md", line: 1, context: "C plan." },
++    ],
++  });
++  expect(index.get("C/Plan.md")).toEqual({
++    linked: [],
++    unlinked: [
++      { source: "A/Alpha/Plan.md", line: 1, context: "Alpha plan." },
++      { source: "B/Plan.md", line: 1, context: "B plan." },
++    ],
++  });
++});
++
++test("the first of duplicate reference definitions wins, like the reader", () => {
++  const files = [
++    { path: "Beta.md", content: "# Beta\n" },
++    { path: "Gamma.md", content: "# Gamma\n" },
++    {
++      path: "Note.md",
++      content: "See [label][b].\n\n[b]: Beta.md\n[b]: Gamma.md\n",
++    },
++  ];
++  const index = buildBacklinkIndex(files, SHORT);
++  // CommonMark: the first matching definition takes precedence, so the
++  // rendered link lands on Beta.md and Gamma.md gets no hit.
++  expect(index.get("Beta.md")?.linked).toEqual([
++    { source: "Note.md", line: 1, context: "See [label][b]." },
++  ]);
++  expect(index.get("Gamma.md")?.linked).toEqual([]);
++  // Definition lines are link machinery, never plain-text mentions.
++  expect(index.get("Beta.md")?.unlinked).toEqual([]);
++  expect(index.get("Gamma.md")?.unlinked).toEqual([]);
++});
++
++test("note: destinations are exact paths, not format-dependent targets", () => {
++  const files = [
++    { path: "Beta.md", content: "# Beta\n" },
++    { path: "Archive/Beta.md", content: "# Archived\n" },
++    { path: "Note.md", content: "Open [x](note:Beta.md) now.\nAnd [y](note:Archive%2FBeta.md) too.\n" },
++  ];
++  const index = buildBacklinkIndex(files, SHORT);
++  // A bare [[Beta]] would be ambiguous here; note: names the exact path the
++  // reader's anchor opens.
++  expect(index.get("Beta.md")?.linked).toEqual([
++    { source: "Note.md", line: 1, context: "Open [x](note:Beta.md) now." },
++  ]);
++  expect(index.get("Archive/Beta.md")?.linked).toEqual([
++    { source: "Note.md", line: 2, context: "And [y](note:Archive%2FBeta.md) too." },
++  ]);
++});
++
++/* ------------------------------------------------------------------ *
++ * GET /api/backlinks over a temp vault
++ * ------------------------------------------------------------------ */
++
++describe("GET /api/backlinks", () => {
++  let dataRoot: string;
++  let primary: string;
++  let app: ReturnType<typeof createApp>;
++  let server: Server;
++  let base: string;
++
++  beforeEach(async () => {
++    await mkdir(SCRATCH, { recursive: true });
++    dataRoot = await mkdtemp(join(SCRATCH, "agent-os-backlinks-"));
++    primary = join(dataRoot, "workspace");
++    await mkdir(join(primary, ".obsidian"), { recursive: true });
++    await mkdir(join(primary, "Archive"), { recursive: true });
++    await mkdir(join(primary, "node_modules"), { recursive: true });
++    // The vault's own Obsidian settings: vault-root link format.
++    await writeFile(
++      join(primary, ".obsidian", "app.json"),
++      JSON.stringify({ useMarkdownLinks: false, newLinkFormat: "absolute" }),
++    );
++    await writeFile(join(primary, "Beta.md"), "# Beta\n\nThe target note.\n");
++    await writeFile(
++      join(primary, "Alpha.md"),
++      [
++        "# Alpha",
++        "",
++        "Leads to [[Beta|the beta note]] every time.",
++        "",
++        "The nested copy [[Archive/Beta|archived beta]] stays distinct.",
++        "",
++      ].join("\n"),
++    );
++    await writeFile(
++      join(primary, "Gamma.md"),
++      "# Gamma\n\nBeta is mentioned here without a link.\n",
++    );
++    await writeFile(
++      join(primary, "Archive", "Beta.md"),
++      "# Archived\n\nOlder copy.\n",
++    );
++    // Excluded tree: the same exclusions as the note tree (workspace.ts:6-11).
++    await writeFile(
++      join(primary, "node_modules", "Sneaky.md"),
++      "# Sneaky\n\n[[Beta|from node_modules]]\n",
++    );
++    app = createApp(dataRoot, { workspaceRoot: primary });
++    server = app.listen(0, "127.0.0.1");
++    await new Promise<void>((resolve) => server.once("listening", resolve));
++    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
++  });
++
++  afterEach(async () => {
++    await new Promise<void>((resolve, reject) =>
++      server.close((error) => (error ? reject(error) : resolve())),
++    );
++    // Storage init keeps running after close; let it settle before removal.
++    await (app.locals.ready as Promise<unknown>).catch(() => {});
++    await rm(dataRoot, {
++      recursive: true,
++      force: true,
++      maxRetries: 5,
++      retryDelay: 50,
++    });
++  });
++
++  async function backlinks(
++    query: string,
++  ): Promise<{ status: number; data: BacklinksResult | { error: string } }> {
++    const response = await fetch(base + "/api/backlinks" + query);
++    const text = await response.text();
++    return { status: response.status, data: text ? JSON.parse(text) : null };
++  }
++
++  test("returns linked and unlinked hits with 1-based lines", async () => {
++    const beta = await backlinks("?path=Beta.md");
++    expect(beta.status).toBe(200);
++    expect(beta.data).toEqual({
++      linked: [
++        {
++          source: "Alpha.md",
++          line: 3,
++          context: "Leads to [[Beta|the beta note]] every time.",
++        },
++      ],
++      unlinked: [
++        {
++          source: "Gamma.md",
++          line: 3,
++          context: "Beta is mentioned here without a link.",
++        },
++      ],
++    });
++
++    const nested = await backlinks("?path=Archive%2FBeta.md");
++    expect(nested.status).toBe(200);
++    expect(nested.data).toEqual({
++      linked: [
++        {
++          source: "Alpha.md",
++          line: 5,
++          context:
++            "The nested copy [[Archive/Beta|archived beta]] stays distinct.",
++        },
++      ],
++      unlinked: [
++        // Name-based: the root note's own name text names "Beta" too.
++        { source: "Beta.md", line: 1, context: "# Beta" },
++        {
++          source: "Gamma.md",
++          line: 3,
++          context: "Beta is mentioned here without a link.",
++        },
++      ],
++    });
++  });
++
++  test("returns an empty result for an unknown path, not 404", async () => {
++    const missing = await backlinks("?path=Nope.md");
++    expect(missing.status).toBe(200);
++    expect(missing.data).toEqual({ linked: [], unlinked: [] });
++  });
++
++  test("requires a path", async () => {
++    const bare = await backlinks("");
++    expect(bare.status).toBe(400);
++  });
++});
++
++describe("GET /api/backlinks — full listing namespace", () => {
++  let dataRoot: string;
++  let server: Server;
++  let base: string;
++
++  beforeEach(async () => {
++    await mkdir(SCRATCH, { recursive: true });
++    dataRoot = await mkdtemp(join(SCRATCH, "agent-os-backlinks-ns-"));
++    const primary = join(dataRoot, "workspace");
++    const longDir = join(primary, "Archive", "x".repeat(250));
++    await mkdir(longDir, { recursive: true });
++    // No .obsidian: the vault's link format falls back to shortest, where a
++    // duplicate basename makes a bare target ambiguous.
++    await writeFile(join(primary, "Beta.md"), "# Beta\n\nBody.\n");
++    await writeFile(join(primary, "Note.md"), "See [[Beta]] here.\n");
++    // Listed, but unreadable: its path exceeds the note read path limit.
++    await writeFile(join(longDir, "Beta.md"), "# Nested\n\nOlder copy.\n");
++    const app = createApp(dataRoot, { workspaceRoot: primary });
++    server = app.listen(0, "127.0.0.1");
++    await new Promise<void>((resolve) => server.once("listening", resolve));
++    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
++  });
++
++  afterEach(async () => {
++    await new Promise<void>((resolve, reject) =>
++      server.close((error) => (error ? reject(error) : resolve())),
++    );
++    await rm(dataRoot, {
++      recursive: true,
++      force: true,
++      maxRetries: 5,
++      retryDelay: 50,
++    });
++  });
++
++  test("an unreadable duplicate keeps a bare target ambiguous", async () => {
++    const response = await fetch(base + "/api/backlinks?path=Beta.md");
++    expect(response.status).toBe(200);
++    // Without the unreadable nested duplicate in the namespace, [[Beta]]
++    // would have resolved to the root note and produced a linked hit.
++    expect(await response.json()).toEqual({ linked: [], unlinked: [] });
++  });
++});
+diff --git a/tests/note-decorations.test.ts b/tests/note-decorations.test.ts
+new file mode 100644
+index 0000000..3c6b5d7
+--- /dev/null
++++ b/tests/note-decorations.test.ts
+@@ -0,0 +1,437 @@
++// @vitest-environment jsdom
++import { createElement } from "react";
++import { cleanup, render, waitFor } from "@testing-library/react";
++import { describe, expect, test } from "vitest";
++import { Text } from "@codemirror/state";
++import type { DecorationSet } from "@codemirror/view";
++import type { WorkspaceLinkSettings } from "../shared/types";
++import { NotePreview, resolveObsidianNotePath } from "../src/components/NotePreview";
++import NoteEditor from "../src/components/notes/NoteEditor";
++import { buildDecorations } from "../src/components/notes/decorations";
++
++/**
++ * Unit tests for the pure live-preview decoration builder. Link resolution
++ * follows the documented `resolveObsidianNotePath` contract: tests inject a
++ * fixed `WorkspaceLinkSettings` (never fetch) and a fixed note list, and every
++ * expected `data-wikilink-path` is computed through the resolver itself.
++ */
++
++const settings: WorkspaceLinkSettings = {
++  workspaceId: "ws-test",
++  useMarkdownLinks: false,
++  newLinkFormat: "shortest",
++  source: "obsidian",
++  detail: "fixed test fixture",
++};
++const notes = ["Alpha.md", "Beta.md"];
++const currentPath = "Index.md";
++
++const source = [
++  "---",
++  "title: Test",
++  "tags: [a]",
++  "---",
++  "",
++  "# H1",
++  "",
++  "See [[Alpha]] and [[Alpha|alias]] and [label](Beta.md) and [[Nope]].",
++  "",
++  "`code` and **bold** marks.",
++].join("\n");
++
++const doc = Text.of(source.split("\n"));
++
++type Marked = {
++  from: number;
++  to: number;
++  classes: string[];
++  attributes: Record<string, string> | undefined;
++};
++
++function listDecorations(set: DecorationSet): Marked[] {
++  const out: Marked[] = [];
++  for (let iter = set.iter(); iter.value; iter.next()) {
++    const spec = iter.value.spec as {
++      class?: string;
++      attributes?: Record<string, string>;
++    };
++    out.push({
++      from: iter.from,
++      to: iter.to,
++      classes: (spec.class ?? "").split(/\s+/).filter(Boolean),
++      attributes: spec.attributes,
++    });
++  }
++  return out;
++}
++
++function findExact(
++  marks: Marked[],
++  className: string,
++  from: number,
++  to: number,
++): Marked | undefined {
++  return marks.find(
++    (m) => m.classes.includes(className) && m.from === from && m.to === to,
++  );
++}
++
++function syntaxOnLine(marks: Marked[], lineNumber: number): Marked[] {
++  const line = doc.line(lineNumber);
++  return marks.filter(
++    (m) =>
++      m.classes.includes("note-cm__syntax") &&
++      m.to > line.from &&
++      m.from < line.to,
++  );
++}
++
++// Fixture offsets, derived from the source so the ranges stay exact.
++const alphaFrom = source.indexOf("[[Alpha]]");
++const aliasFrom = source.indexOf("[[Alpha|alias]]");
++const mdFrom = source.indexOf("[label](Beta.md)");
++const nopeFrom = source.indexOf("[[Nope]]");
++const codeFrom = source.indexOf("`code`");
++const boldFrom = source.indexOf("**bold**");
++
++const alphaPath = resolveObsidianNotePath("Alpha", notes, currentPath, settings);
++const betaPath = resolveObsidianNotePath("Beta.md", notes, currentPath, settings);
++
++describe("buildDecorations — wikilink resolution", () => {
++  test("fixture sanity: the injected settings resolve Alpha and Beta.md", () => {
++    expect(alphaPath).toBe("Alpha.md");
++    expect(betaPath).toBe("Beta.md");
++    expect(resolveObsidianNotePath("Nope", notes, currentPath, settings)).toBe(
++      null,
++    );
++  });
++
++  test("resolved wikilinks get the resolved class with data-wikilink-path matching resolveObsidianNotePath", () => {
++    const marks = listDecorations(
++      buildDecorations(doc, settings, { notes, currentPath }),
++    );
++    const plain = findExact(
++      marks,
++      "note-cm__wikilink--resolved",
++      alphaFrom,
++      alphaFrom + "[[Alpha]]".length,
++    );
++    expect(plain).toBeTruthy();
++    expect(plain?.attributes?.["data-wikilink-path"]).toBe(alphaPath);
++
++    const alias = findExact(
++      marks,
++      "note-cm__wikilink--resolved",
++      aliasFrom,
++      aliasFrom + "[[Alpha|alias]]".length,
++    );
++    expect(alias).toBeTruthy();
++    expect(alias?.attributes?.["data-wikilink-path"]).toBe(alphaPath);
++  });
++
++  test("markdown note links resolve through the same contract", () => {
++    const marks = listDecorations(
++      buildDecorations(doc, settings, { notes, currentPath }),
++    );
++    const link = findExact(
++      marks,
++      "note-cm__wikilink--resolved",
++      mdFrom,
++      mdFrom + "[label](Beta.md)".length,
++    );
++    expect(link).toBeTruthy();
++    expect(link?.attributes?.["data-wikilink-path"]).toBe(betaPath);
++  });
++
++  test("unresolved wikilinks get the unresolved class and no path attribute", () => {
++    const marks = listDecorations(
++      buildDecorations(doc, settings, { notes, currentPath }),
++    );
++    const dead = findExact(
++      marks,
++      "note-cm__wikilink--unresolved",
++      nopeFrom,
++      nopeFrom + "[[Nope]]".length,
++    );
++    expect(dead).toBeTruthy();
++    expect(dead?.attributes?.["data-wikilink-path"]).toBeUndefined();
++  });
++});
++
++describe("buildDecorations — syntax dimming", () => {
++  test("markdown marks get the syntax-dim class off the cursor line", () => {
++    const marks = listDecorations(
++      buildDecorations(doc, settings, {
++        notes,
++        currentPath,
++        cursorPos: doc.line(6).from,
++      }),
++    );
++    // [[ and ]] marks of a wikilink.
++    expect(findExact(marks, "note-cm__syntax", alphaFrom, alphaFrom + 2)).toBeTruthy();
++    expect(
++      findExact(
++        marks,
++        "note-cm__syntax",
++        alphaFrom + "[[Alpha]]".length - 2,
++        alphaFrom + "[[Alpha]]".length,
++      ),
++    ).toBeTruthy();
++    // Inline code backticks.
++    expect(findExact(marks, "note-cm__syntax", codeFrom, codeFrom + 1)).toBeTruthy();
++    expect(
++      findExact(marks, "note-cm__syntax", codeFrom + "`code`".length - 1, codeFrom + "`code`".length),
++    ).toBeTruthy();
++    // Strong-emphasis marks.
++    expect(findExact(marks, "note-cm__syntax", boldFrom, boldFrom + 2)).toBeTruthy();
++    expect(
++      findExact(
++        marks,
++        "note-cm__syntax",
++        boldFrom + "**bold**".length - 2,
++        boldFrom + "**bold**".length,
++      ),
++    ).toBeTruthy();
++  });
++
++  test("syntax marks on the cursor line are not dimmed", () => {
++    const line10 = doc.line(10);
++    const marks = listDecorations(
++      buildDecorations(doc, settings, {
++        notes,
++        currentPath,
++        cursorPos: line10.from + 3,
++      }),
++    );
++    expect(syntaxOnLine(marks, 10)).toHaveLength(0);
++    // Marks away from the cursor line stay dimmed.
++    expect(findExact(marks, "note-cm__syntax", alphaFrom, alphaFrom + 2)).toBeTruthy();
++
++    const line8 = doc.line(8);
++    const onLinkLine = listDecorations(
++      buildDecorations(doc, settings, {
++        notes,
++        currentPath,
++        cursorPos: line8.from + 6,
++      }),
++    );
++    expect(syntaxOnLine(onLinkLine, 8)).toHaveLength(0);
++    expect(
++      findExact(onLinkLine, "note-cm__syntax", codeFrom, codeFrom + 1),
++    ).toBeTruthy();
++    expect(line8.from <= alphaFrom && alphaFrom < line8.to).toBe(true);
++  });
++});
++
++describe("buildDecorations — headings and frontmatter", () => {
++  test("headings get the heading class and dimmed hash marks", () => {
++    const marks = listDecorations(
++      buildDecorations(doc, settings, { notes, currentPath }),
++    );
++    const line6 = doc.line(6);
++    const heading = findExact(
++      marks,
++      "note-cm__heading",
++      line6.from,
++      line6.to,
++    );
++    expect(heading).toBeTruthy();
++    expect(heading?.attributes?.["data-heading-level"]).toBe("1");
++    expect(
++      findExact(marks, "note-cm__syntax", line6.from, line6.from + 1),
++    ).toBeTruthy();
++  });
++
++  test("frontmatter gets no decorations at all", () => {
++    const marks = listDecorations(
++      buildDecorations(doc, settings, { notes, currentPath }),
++    );
++    const frontmatterEnd = doc.line(4).to;
++    expect(marks.every((m) => m.from >= frontmatterEnd)).toBe(true);
++  });
++});
++
++describe("NoteEditor — the ViewPlugin is mounted", () => {
++  test("decorations reach the editor DOM through noteExtensions", () => {
++    render(
++      createElement(NoteEditor, {
++        value: "# H1\n\nSee [[Alpha]] here.\n",
++        onChange: () => {},
++        currentPath,
++        noteNames: notes,
++        linkSettings: settings,
++      }),
++    );
++    const content = document.querySelector(".cm-content") as HTMLElement;
++    expect(content.querySelector(".note-cm__heading")).toBeTruthy();
++    expect(
++      content.querySelector(
++        '.note-cm__wikilink--resolved[data-wikilink-path="Alpha.md"]',
++      ),
++    ).toBeTruthy();
++    expect(content.querySelector(".note-cm__syntax")).toBeTruthy();
++    cleanup();
++  });
++
++  test("a context-only reconfiguration repaints stale decorations", async () => {
++    const value = "See [[Alpha]] here.\n";
++    const { rerender } = render(
++      createElement(NoteEditor, { value, onChange: () => {} }),
++    );
++    const content = () =>
++      document.querySelector(".cm-content") as HTMLElement;
++    // Unknown settings + empty note list: the link stays inert.
++    expect(content().querySelector("[data-wikilink-path]")).toBeNull();
++    expect(
++      content().querySelector(".note-cm__wikilink--unresolved"),
++    ).toBeTruthy();
++    // The resolution context arrives through props only — the document text
++    // never changes, so a stale plugin would keep the link unresolved.
++    rerender(
++      createElement(NoteEditor, {
++        value,
++        onChange: () => {},
++        currentPath,
++        noteNames: ["Alpha.md"],
++        linkSettings: settings,
++      }),
++    );
++    await waitFor(() => {
++      expect(
++        content().querySelector(
++          '.note-cm__wikilink--resolved[data-wikilink-path="Alpha.md"]',
++        ),
++      ).toBeTruthy();
++    });
++    cleanup();
++  });
++});
++
++describe("wikilinks inside existing Markdown links stay literal (preview parity)", () => {
++  const fixture = "[see [[Alpha]]](https://example.com)";
++
++  test("NotePreview renders one external link with a literal [[Alpha]] label", () => {
++    const { container, unmount } = render(
++      createElement(NotePreview, {
++        content: fixture,
++        currentPath,
++        onOpenNote: () => {},
++        resolveNotePath: (target, ctx) =>
++          resolveObsidianNotePath(target, notes, ctx.currentPath, settings),
++      }),
++    );
++    const anchors = container.querySelectorAll("a");
++    expect(anchors).toHaveLength(1);
++    expect(anchors[0].textContent).toContain("[[Alpha]]");
++    expect(container.querySelector("[data-wikilink-path]")).toBeNull();
++    unmount();
++  });
++
++  test("buildDecorations builds no wikilink decoration for the link label", () => {
++    const marks = listDecorations(
++      buildDecorations(Text.of([fixture]), settings, { notes, currentPath }),
++    );
++    expect(
++      marks.filter((m) => m.classes.some((c) => c.includes("wikilink"))),
++    ).toHaveLength(0);
++    // The inner brackets of the label's literal text get no decoration at all.
++    const labelStart = fixture.indexOf("[[Alpha]]");
++    const labelEnd = labelStart + "[[Alpha]]".length;
++    expect(
++      marks.some((m) => m.from < labelEnd && m.to > labelStart),
++    ).toBe(false);
++  });
++});
++
++describe("link shapes are excluded only when the preview sees a link", () => {
++  function decoratedWikilinks(
++    content: string,
++  ): { text: string; path: string | null }[] {
++    const d = Text.of(content.split("\n"));
++    const marks = listDecorations(
++      buildDecorations(d, settings, { notes, currentPath }),
++    );
++    return marks
++      .filter((m) => m.classes.some((c) => c.includes("wikilink")))
++      .map((m) => ({
++        text: d.sliceString(m.from, m.to),
++        path: m.attributes?.["data-wikilink-path"] ?? null,
++      }));
++  }
++
++  function previewWikiPaths(content: string): (string | null)[] {
++    const { container, unmount } = render(
++      createElement(NotePreview, {
++        content,
++        currentPath,
++        onOpenNote: () => {},
++        resolveNotePath: (target, ctx) =>
++          resolveObsidianNotePath(target, notes, ctx.currentPath, settings),
++      }),
++    );
++    const paths = Array.from(
++      container.querySelectorAll("[data-wikilink-path]"),
++    ).map((el) => el.getAttribute("data-wikilink-path"));
++    unmount();
++    return paths;
++  }
++
++  test("adjacent wikilinks [[Alpha]][[Beta]] both decorate", () => {
++    const fixture = "[[Alpha]][[Beta]]";
++    expect(decoratedWikilinks(fixture)).toEqual([
++      { text: "[[Alpha]]", path: "Alpha.md" },
++      { text: "[[Beta]]", path: "Beta.md" },
++    ]);
++    expect(previewWikiPaths(fixture)).toEqual(["Alpha.md", "Beta.md"]);
++  });
++
++  test("a wikilink in a label with an UNDEFINED reference decorates", () => {
++    const fixture = "[see [[Alpha]]][missing]";
++    expect(decoratedWikilinks(fixture)).toEqual([
++      { text: "[[Alpha]]", path: "Alpha.md" },
++    ]);
++    expect(previewWikiPaths(fixture)).toEqual(["Alpha.md"]);
++  });
++
++  test("a wikilink in a label with an INVALID inline destination decorates", () => {
++    const fixture = "[see [[Alpha]]](not a valid destination)";
++    expect(decoratedWikilinks(fixture)).toEqual([
++      { text: "[[Alpha]]", path: "Alpha.md" },
++    ]);
++    expect(previewWikiPaths(fixture)).toEqual(["Alpha.md"]);
++  });
++
++  test("an escaped space does not make the destination valid", () => {
++    // CommonMark: `\ ` is not a backslash escape (space is not punctuation),
++    // so `not\ valid` still contains a space and cannot be a destination.
++    const fixture = "[see [[Alpha]]](not\\ valid)";
++    expect(decoratedWikilinks(fixture)).toEqual([
++      { text: "[[Alpha]]", path: "Alpha.md" },
++    ]);
++    expect(previewWikiPaths(fixture)).toEqual(["Alpha.md"]);
++  });
++
++  test("an EMPTY destination is a real link and the label stays literal", () => {
++    for (const fixture of ["[see [[Alpha]]]()", "[see [[Alpha]]]( )"]) {
++      expect(decoratedWikilinks(fixture)).toEqual([]);
++      expect(previewWikiPaths(fixture)).toEqual([]);
++    }
++  });
++
++  test("a DEFINED reference keeps its label literal in the decorations", () => {
++    // CommonMark: a defined reference is a real link, so its label is source
++    // syntax and never a wikilink. (Preview divergence documented in the
++    // round-2 report: `NotePreview.tsx` `walkTree` gates on `type === "link"`
++    // only, so micromark `linkReference` labels are still wikilink-transformed
++    // there — nested-anchor output in a read-only file. The fixtures above
++    // pin the reviewed preview parity exactly.)
++    const fixture = "[ref]: https://example.com\n\n[see [[Alpha]]][ref]";
++    expect(decoratedWikilinks(fixture)).toEqual([]);
++  });
++
++  test("image labels are literal like in the preview", () => {
++    const fixture = "![see [[Alpha]]](img.png)";
++    expect(decoratedWikilinks(fixture)).toEqual([]);
++    expect(previewWikiPaths(fixture)).toEqual([]);
++  });
++});
+diff --git a/tests/note-editor.test.tsx b/tests/note-editor.test.tsx
+index b263625..4c46148 100644
+--- a/tests/note-editor.test.tsx
++++ b/tests/note-editor.test.tsx
+@@ -3,10 +3,19 @@ import React from "react";
+ import { afterEach, describe, expect, test, vi } from "vitest";
+ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
++import { EditorView } from "@codemirror/view";
++import { undo } from "@codemirror/commands";
+ import NoteEditor, { noteExtensions } from "../src/components/notes/NoteEditor";
+ 
+ afterEach(cleanup);
+ 
++function editorView(): EditorView {
++  const content = screen.getByLabelText("Markdown editor");
++  const view = EditorView.findFromDOM(content as HTMLElement);
++  expect(view).toBeTruthy();
++  return view as EditorView;
++}
++
+ describe("NoteEditor (CodeMirror shell)", () => {
+   test("emits onChange with the BOM and CRLF preserved exactly", async () => {
+     const onChange = vi.fn();
+@@ -65,9 +74,14 @@ describe("NoteEditor (CodeMirror shell)", () => {
+   });
+ 
+   test("readOnly keeps the document non-editable", () => {
+-    render(<NoteEditor value={"locked"} onChange={() => {}} readOnly />);
++    const onChange = vi.fn();
++    render(<NoteEditor value={"locked"} onChange={onChange} readOnly />);
+     const content = screen.getByLabelText("Markdown editor");
+     expect(content.getAttribute("contenteditable")).toBe("false");
++    // The legacy value mirror must not edit a read-only document either.
++    fireEvent.change(content, { target: { value: "hacked" } });
++    expect((content as unknown as { value: string }).value).toBe("locked");
++    expect(onChange).not.toHaveBeenCalled();
+   });
+ 
+   test("noteExtensions exports the composed extension set", () => {
+@@ -76,3 +90,152 @@ describe("NoteEditor (CodeMirror shell)", () => {
+     expect(extensions.length).toBeGreaterThan(0);
+   });
+ });
++
++describe("line endings survive every transaction and undo", () => {
++  test("mixed LF, CRLF and lone-CR separators are never normalized", () => {
++    const onChange = vi.fn();
++    const original = "\uFEFFa\r\n b\nc\rd";
++    render(<NoteEditor value={original} onChange={onChange} />);
++    const view = editorView();
++    // A real CM transaction appending at the very end.
++    view.dispatch({
++      changes: { from: view.state.doc.length, insert: "z" },
++      selection: { anchor: view.state.doc.length + 1 },
++    });
++    expect(onChange).toHaveBeenLastCalledWith("\uFEFFa\r\n b\nc\rdz");
++  });
++
++  test("deleting a newline then undoing restores the exact bytes", () => {
++    const onChange = vi.fn();
++    render(<NoteEditor value={"a\r\nb"} onChange={onChange} />);
++    const view = editorView();
++    // The document holds the exact chars "a", "\r", "\n", "b": delete the "\n".
++    expect(view.state.doc.toString()).toBe("a\r\nb");
++    view.dispatch({ changes: { from: 2, to: 3, insert: "" } });
++    expect(onChange).toHaveBeenLastCalledWith("a\rb");
++    expect(undo(view)).toBe(true);
++    expect(onChange).toHaveBeenLastCalledWith("a\r\nb");
++    expect(view.state.doc.toString()).toBe("a\r\nb");
++  });
++});
++
++describe("undo history is scoped to the note", () => {
++  test("undo never resurrects text from before an authoritative value", async () => {
++    const onChange = vi.fn();
++    const { rerender } = render(<NoteEditor value={"a"} onChange={onChange} />);
++    const user = userEvent.setup();
++    await user.type(screen.getByLabelText("Markdown editor"), "x");
++    expect(editorView().state.doc.toString()).toBe("ax");
++    // The parent replaces the text (external edit, restore, note switch).
++    rerender(<NoteEditor value={"external"} onChange={onChange} />);
++    expect(editorView().state.doc.toString()).toBe("external");
++    expect(undo(editorView())).toBe(false);
++    expect(editorView().state.doc.toString()).toBe("external");
++    // The authoritative replacement itself is not an editor change.
++    expect(onChange).toHaveBeenLastCalledWith("ax");
++  });
++
++  test("switching notes resets undo: B never receives A's text", async () => {
++    const onChange = vi.fn();
++    const { rerender } = render(
++      <NoteEditor value={"A"} onChange={onChange} currentPath="notes/a.md" />,
++    );
++    const user = userEvent.setup();
++    await user.type(screen.getByLabelText("Markdown editor"), "x");
++    rerender(
++      <NoteEditor value={"B"} onChange={onChange} currentPath="notes/b.md" />,
++    );
++    const view = editorView();
++    expect(view.state.doc.toString()).toBe("B");
++    expect(undo(view)).toBe(false);
++    expect(view.state.doc.toString()).toBe("B");
++  });
++});
++
++describe("input is left to CodeMirror on the native (trusted) path", () => {
++  // jsdom cannot produce isTrusted events; the legacy test adapter claims
++  // untrusted input only, and this switch turns even that off so the editor
++  // behaves exactly as it does for real keystrokes.
++  function withNativeInput(fn: () => void) {
++    const g = globalThis as { __noteEditorNativeInput?: boolean };
++    g.__noteEditorNativeInput = true;
++    try {
++      fn();
++    } finally {
++      delete g.__noteEditorNativeInput;
++    }
++  }
++
++  test("a key never moves the caret and beforeinput is never intercepted", () => {
++    withNativeInput(() => {
++      const onChange = vi.fn();
++      render(<NoteEditor value={"abc"} onChange={onChange} />);
++      const content = screen.getByLabelText("Markdown editor");
++      const view = editorView();
++      // The user clicked at char 1 (CodeMirror owns the caret).
++      view.dispatch({ selection: { anchor: 1 } });
++
++      const keydown = new KeyboardEvent("keydown", {
++        key: "z",
++        bubbles: true,
++        cancelable: true,
++      });
++      content.dispatchEvent(keydown);
++      expect(view.state.selection.main.head).toBe(1);
++      expect(keydown.defaultPrevented).toBe(false);
++
++      const beforeInput = new InputEvent("beforeinput", {
++        inputType: "insertText",
++        data: "z",
++        bubbles: true,
++        cancelable: true,
++      });
++      const proceeded = content.dispatchEvent(beforeInput);
++      expect(proceeded).toBe(true);
++      expect(onChange).not.toHaveBeenCalled();
++    });
++  });
++
++  test("Tab is not claimed by the keymap and keeps moving focus", () => {
++    withNativeInput(() => {
++      render(<NoteEditor value={"abc"} onChange={() => {}} />);
++      const content = screen.getByLabelText("Markdown editor");
++      const tab = new KeyboardEvent("keydown", {
++        key: "Tab",
++        bubbles: true,
++        cancelable: true,
++      });
++      content.dispatchEvent(tab);
++      expect(tab.defaultPrevented).toBe(false);
++    });
++  });
++});
++
++describe("emissions distinguish editor changes from prop syncs", () => {
++  test("two rapid edits both emit; the prop echo resolves to the final text", () => {
++    const onChange = vi.fn();
++    const { rerender } = render(<NoteEditor value={"a"} onChange={onChange} />);
++    const view = editorView();
++    // Two transactions before any React echo: a -> ab -> a.
++    view.dispatch({
++      changes: { from: 1, insert: "b" },
++      selection: { anchor: 2 },
++    });
++    view.dispatch({
++      changes: { from: 1, to: 2, insert: "" },
++      selection: { anchor: 1 },
++    });
++    expect(onChange.mock.calls.map((call) => call[0])).toEqual(["ab", "a"]);
++    expect(view.state.doc.toString()).toBe("a");
++
++    // The parent echoes the final text: no document change, no emission.
++    rerender(<NoteEditor value={"a"} onChange={onChange} />);
++    expect(editorView().state.doc.toString()).toBe("a");
++    expect(onChange.mock.calls.map((call) => call[0])).toEqual(["ab", "a"]);
++
++    // An external value replaces the document without emitting.
++    rerender(<NoteEditor value={"external"} onChange={onChange} />);
++    expect(editorView().state.doc.toString()).toBe("external");
++    expect(onChange.mock.calls.map((call) => call[0])).toEqual(["ab", "a"]);
++  });
++});
+diff --git a/tests/note-page-identity.test.tsx b/tests/note-page-identity.test.tsx
+new file mode 100644
+index 0000000..3eca236
+--- /dev/null
++++ b/tests/note-page-identity.test.tsx
+@@ -0,0 +1,221 @@
++// @vitest-environment jsdom
++import React from "react";
++import { afterEach, describe, expect, test, vi } from "vitest";
++import { cleanup, render, screen } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { parse as parseYaml } from "yaml";
++import {
++  parseIdentity,
++  updateIdentity,
++} from "../src/components/notes/pageIdentity";
++import PageIdentity from "../src/components/notes/PageIdentity";
++
++afterEach(cleanup);
++
++describe("parseIdentity", () => {
++  test("finds both keys in a CRLF document", () => {
++    const doc =
++      "---\r\nicon: 📚\r\ncover: covers/lib.png\r\ntitle: t\r\n---\r\nBody\r\n";
++    const identity = parseIdentity(doc);
++    expect(identity.icon).toBe("📚");
++    expect(identity.cover).toBe("covers/lib.png");
++    expect(identity.bodyStart).toBe(doc.indexOf("Body"));
++  });
++
++  test("finds none in a document without frontmatter", () => {
++    const doc = "Just a note.\nicon: 🚫\ncover: nope\n";
++    const identity = parseIdentity(doc);
++    expect(identity.icon).toBeUndefined();
++    expect(identity.cover).toBeUndefined();
++    expect(identity.bodyStart).toBe(0);
++  });
++});
++
++describe("updateIdentity", () => {
++  test("prepends a frontmatter block and leaves the body untouched", () => {
++    const body = "Line one\nLine two\n";
++    expect(updateIdentity(body, { icon: "📚" })).toBe(
++      "---\nicon: 📚\n---\n" + body,
++    );
++  });
++
++  test("edits only the icon line in an existing block, byte-identical elsewhere", () => {
++    const doc =
++      "---\nicon: old\ntitle: Keep me \ncover: c.png\n---\nBody\r\n\r\n---\nnot frontmatter\n";
++    expect(updateIdentity(doc, { icon: "📚" })).toBe(
++      doc.replace("icon: old", "icon: 📚"),
++    );
++  });
++
++  test("creates a CRLF block for a CRLF document", () => {
++    const body = "Body\r\n";
++    expect(updateIdentity(body, { icon: "📚" })).toBe(
++      "---\r\nicon: 📚\r\n---\r\n" + body,
++    );
++  });
++
++  test("appends a missing key inside an existing block without shifting bytes", () => {
++    const doc = "---\nicon: 📚\n---\nBody\n";
++    expect(updateIdentity(doc, { cover: "c.png" })).toBe(
++      "---\nicon: 📚\ncover: c.png\n---\nBody\n",
++    );
++  });
++
++  test("removes a key line when patched to null", () => {
++    const doc = "---\nicon: 📚\ncover: c.png\n---\nBody\n";
++    expect(updateIdentity(doc, { icon: null })).toBe(
++      "---\ncover: c.png\n---\nBody\n",
++    );
++  });
++});
++
++describe("PageIdentity", () => {
++  test("clicking the icon opens the emoji picker and writes through onChange", async () => {
++    const onChange = vi.fn();
++    render(<PageIdentity value={"Body only\n"} onChange={onChange} />);
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /add icon/i }));
++    await user.click(screen.getByRole("button", { name: "📚" }));
++    expect(onChange).toHaveBeenCalledWith("---\nicon: 📚\n---\nBody only\n");
++  });
++
++  test("remove icon deletes the key through onChange", async () => {
++    const onChange = vi.fn();
++    render(
++      <PageIdentity value={"---\nicon: 📚\n---\nBody\n"} onChange={onChange} />,
++    );
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /page icon/i }));
++    await user.click(screen.getByRole("button", { name: /remove icon/i }));
++    expect(onChange).toHaveBeenCalledWith("---\n---\nBody\n");
++  });
++
++  test("cover input writes a vault-relative cover through onChange", async () => {
++    const onChange = vi.fn();
++    render(
++      <PageIdentity value={"---\nicon: 📚\n---\nBody\n"} onChange={onChange} />,
++    );
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /add cover/i }));
++    await user.type(
++      screen.getByLabelText(/cover path or url/i),
++      "covers/lib.png",
++    );
++    await user.click(screen.getByRole("button", { name: /save cover/i }));
++    expect(onChange).toHaveBeenCalledWith(
++      "---\nicon: 📚\ncover: covers/lib.png\n---\nBody\n",
++    );
++  });
++
++  test("renders a cover URL in the cover strip", () => {
++    render(
++      <PageIdentity
++        value={"---\ncover: https://example.com/c.png\n---\nBody\n"}
++        onChange={() => {}}
++      />,
++    );
++    const img = screen.getByRole("img", { name: /cover/i });
++    expect(img.getAttribute("src")).toBe("https://example.com/c.png");
++  });
++});
++
++describe("frontmatter safety", () => {
++  test("nested metadata keys are never read as page identity", () => {
++    const doc =
++      "---\nmetadata:\n  icon: private\n  cover: secret.png\nicon: 📚\n---\nBody\n";
++    const identity = parseIdentity(doc);
++    expect(identity.icon).toBe("📚");
++    expect(identity.cover).toBeUndefined();
++  });
++
++  test("updateIdentity leaves nested keys byte-identical", () => {
++    const doc = "---\r\nmetadata:\r\n  icon: private\r\n---\r\nBody\r\n";
++    expect(updateIdentity(doc, { icon: "📚" })).toBe(
++      "---\r\nmetadata:\r\n  icon: private\r\nicon: 📚\r\n---\r\nBody\r\n",
++    );
++    // No top-level key to remove: the nested line must survive untouched.
++    expect(updateIdentity(doc, { icon: null })).toBe(doc);
++  });
++
++  test("a YAML-sensitive cover path is quoted and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "[cover].png" });
++    expect(out).toBe('---\ncover: "[cover].png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("[cover].png");
++  });
++
++  test("quotes and hash signs round-trip through the quoted scalar", () => {
++    const out = updateIdentity("Body\n", { cover: 'covers/a # "b".png' });
++    expect(out).toBe('---\ncover: "covers/a # \\"b\\".png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe('covers/a # "b".png');
++  });
++
++  test("single-quoted scalars decode on read", () => {
++    const doc = "---\ncover: 'a''s.png'\n---\nBody\n";
++    expect(parseIdentity(doc).cover).toBe("a's.png");
++  });
++
++  test("a trailing colon is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", {
++      cover: "https://example.com/a:",
++    });
++    expect(out).toBe('---\ncover: "https://example.com/a:"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("https://example.com/a:");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("https://example.com/a:");
++  });
++
++  test("a colon followed by a tab is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "a:\tb.png" });
++    expect(out).toBe('---\ncover: "a:\\tb.png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("a:\tb.png");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("a:\tb.png");
++  });
++
++  test("a colon-space value is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "notes: draft" });
++    expect(out).toBe('---\ncover: "notes: draft"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("notes: draft");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("notes: draft");
++  });
++});
++
++describe("PageIdentity note switching", () => {
++  test("switching notes clears pending cover form state", async () => {
++    const onChangeA = vi.fn();
++    const onChangeB = vi.fn();
++    const { rerender } = render(
++      <PageIdentity noteKey="note-a" value={"A body\n"} onChange={onChangeA} />,
++    );
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /add cover/i }));
++    await user.type(
++      screen.getByLabelText(/cover path or url/i),
++      "from-a.png",
++    );
++    rerender(
++      <PageIdentity
++        noteKey="note-b"
++        value={"---\nicon: 📚\n---\nB body\n"}
++        onChange={onChangeB}
++      />,
++    );
++    // The pending form from note A is gone, so it can never submit into note B.
++    expect(screen.queryByLabelText(/cover path or url/i)).toBeNull();
++    expect(onChangeA).not.toHaveBeenCalled();
++    expect(onChangeB).not.toHaveBeenCalled();
++  });
++});
+diff --git a/tests/setup.ts b/tests/setup.ts
+index 8a772cd..6e5d78c 100644
+--- a/tests/setup.ts
++++ b/tests/setup.ts
+@@ -1,3 +1,5 @@
++import { EditorView } from "@codemirror/view";
++
+ // Shared jsdom shims. Keep every shim guarded so node-only suites are untouched.
+ if (typeof window !== "undefined") {
+   if (!window.matchMedia) {
+@@ -102,4 +104,202 @@ if (typeof window !== "undefined") {
+   }
+ }
+ 
++/**
++ * Legacy textarea adapter for CodeMirror editors — TEST INFRASTRUCTURE ONLY.
++ *
++ * The pre-existing suites interact with "Markdown editor" exactly as they
++ * interacted with the textarea it replaced: `.value` reads/writes,
++ * `fireEvent.change`, `userEvent.type` (which clicks first and expects typing
++ * to append at the end) and `user.clear`. This adapter provides that contract
++ * for UNTRUSTED (synthetic) events only — real input is left entirely to
++ * CodeMirror. Tests can switch the adapter off with
++ * `globalThis.__noteEditorNativeInput = true` to exercise the native path
++ * (jsdom cannot produce `isTrusted` events).
++ */
++if (typeof window !== "undefined") {
++  type CMView = InstanceType<typeof EditorView>;
++
++  function nativeInputOnly(): boolean {
++    return (
++      (globalThis as { __noteEditorNativeInput?: boolean })
++        .__noteEditorNativeInput === true
++    );
++  }
++
++  function viewFor(node: EventTarget | null): CMView | undefined {
++    if (!node || (node as Node).nodeType !== 1) return undefined;
++    const el = node as HTMLElement;
++    return (
++      EditorView.findFromDOM(el) ??
++      EditorView.findFromDOM(el.closest(".cm-content") ?? el) ??
++      undefined
++    );
++  }
++
++  // `.value` mirror on the labelled CM content element (always a div). It
++  // lives on `HTMLDivElement.prototype` so `fireEvent`'s native-value setter —
++  // which inspects exactly one prototype level — finds it; native
++  // input/textarea `value` accessors live higher up and shadow this one.
++  Object.defineProperty(HTMLDivElement.prototype, "value", {
++    configurable: true,
++    get(this: HTMLElement): string | undefined {
++      const view = viewFor(this);
++      return view ? view.state.doc.toString() : undefined;
++    },
++    set(this: HTMLElement, next: string) {
++      const view = viewFor(this);
++      if (!view) {
++        Object.defineProperty(this, "value", {
++          value: next,
++          writable: true,
++          configurable: true,
++          enumerable: true,
++        });
++        return;
++      }
++      if (view.state.readOnly) return;
++      const text = String(next);
++      if (text === view.state.doc.toString()) return;
++      view.dispatch({
++        changes: { from: 0, to: view.state.doc.length, insert: text },
++        selection: { anchor: text.length },
++      });
++    },
++  });
++
++  function stateRange(view: CMView): { from: number; to: number } {
++    const main = view.state.selection.main;
++    return { from: main.from, to: main.to };
++  }
++
++  // Map the live DOM selection into the document where possible (a select-all
++  // before clearing, for example); fall back to the editor's own selection.
++  function editRange(view: CMView): { from: number; to: number } {
++    const content = view.contentDOM;
++    const selection = content.ownerDocument.getSelection();
++    try {
++      if (selection && selection.rangeCount > 0) {
++        const range = selection.getRangeAt(0);
++        if (!range.collapsed) {
++          const from = view.posAtDOM(range.startContainer, range.startOffset);
++          const to = view.posAtDOM(range.endContainer, range.endOffset);
++          if (
++            Number.isFinite(from) &&
++            Number.isFinite(to) &&
++            from <= to &&
++            to <= view.state.doc.length
++          ) {
++            return { from, to };
++          }
++        }
++      }
++    } catch {
++      // Detached DOM nodes after a redraw: use the editor selection.
++    }
++    return stateRange(view);
++  }
++
++  function replaceRange(
++    view: CMView,
++    from: number,
++    to: number,
++    insert: string,
++  ): void {
++    view.dispatch({
++      changes: { from, to, insert },
++      selection: { anchor: from + insert.length },
++    });
++  }
++
++  // Synthetic input is applied through transactions instead of DOM mutation:
++  // jsdom's editing model does not reliably drive CodeMirror's DOM observer
++  // for deletions. Typing follows the textarea caret contract (appends at the
++  // end); deletions honor the live DOM selection so select-all-then-clear
++  // still empties the document.
++  document.addEventListener(
++    "beforeinput",
++    (event: Event) => {
++      if (event.isTrusted || nativeInputOnly()) return;
++      const view = viewFor(event.target);
++      if (!view || view.state.readOnly) return;
++      event.preventDefault();
++      const inputEvent = event as InputEvent;
++      const inputType = inputEvent.inputType;
++      const data = inputEvent.data ?? "";
++      switch (inputType) {
++        case "insertText":
++        case "insertReplacementText":
++        case "insertFromPaste":
++        case "insertFromDrop": {
++          const { from, to } = stateRange(view);
++          if (data) replaceRange(view, from, to, data);
++          break;
++        }
++        case "insertParagraph":
++        case "insertLineBreak": {
++          const { from, to } = stateRange(view);
++          replaceRange(view, from, to, "\n");
++          break;
++        }
++        case "deleteContentBackward":
++        case "deleteWordBackward":
++        case "deleteSoftLineBackward": {
++          const { from, to } = editRange(view);
++          if (from !== to) replaceRange(view, from, to, "");
++          else replaceRange(view, Math.max(0, from - 1), from, "");
++          break;
++        }
++        case "deleteContentForward":
++        case "deleteWordForward":
++        case "deleteSoftLineForward": {
++          const { from, to } = editRange(view);
++          if (from !== to) replaceRange(view, from, to, "");
++          else
++            replaceRange(
++              view,
++              from,
++              Math.min(view.state.doc.length, from + 1),
++              "",
++            );
++          break;
++        }
++        case "deleteByCut":
++        case "deleteByDrag":
++        case "deleteContent": {
++          const { from, to } = editRange(view);
++          replaceRange(view, from, to, "");
++          break;
++        }
++        default:
++          break;
++      }
++    },
++    true,
++  );
++
++  document.addEventListener(
++    "keydown",
++    (event: Event) => {
++      if (event.isTrusted || nativeInputOnly()) return;
++      const view = viewFor(event.target);
++      if (!view || view.state.readOnly) return;
++      const keyEvent = event as KeyboardEvent;
++      if (keyEvent.isComposing) return;
++      if (keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.altKey) return;
++      // The textarea caret contract applies to every editing key.
++      const editingKey =
++        keyEvent.key.length === 1 ||
++        keyEvent.key === "Enter" ||
++        keyEvent.key === "Backspace" ||
++        keyEvent.key === "Delete";
++      if (!editingKey) return;
++      const end = view.state.doc.length;
++      const main = view.state.selection.main;
++      if (main.empty && main.head === end) return;
++      view.dispatch({ selection: { anchor: end } });
++    },
++    true,
++  );
++}
++
+ export {};

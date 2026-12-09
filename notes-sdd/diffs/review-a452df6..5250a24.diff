@@ -1,0 +1,641 @@
+diff --git a/src/components/NotePreview.tsx b/src/components/NotePreview.tsx
+index 48e3f53..594c295 100644
+--- a/src/components/NotePreview.tsx
++++ b/src/components/NotePreview.tsx
+@@ -12,6 +12,7 @@ import {
+ import Markdown, { type Components } from "react-markdown";
+ import remarkGfm from "remark-gfm";
+ import remarkParse from "remark-parse";
++import { decodeString } from "micromark-util-decode-string";
+ import { unified } from "unified";
+ import { isSafeNotePath } from "../navigation";
+ import {
+@@ -526,60 +527,54 @@ function isEscapedOccurrence(
+ }
+ 
+ /**
+- * Character references as micromark reads them in text: `&#123;`, `&#x1F600;`
+- * or a named `&amp;`-style reference.
++ * Character-reference spelling: `&#123;`, `&#x1F600;` or `&amp;`-style.
++ * Recognition is the decoder's job — this only bounds the candidate.
+  */
+-const REF_CHUNK = /&(?:#\d{1,7}|#[Xx][\dA-Fa-f]{1,6}|[A-Za-z][\dA-Za-z]{1,31});/y;
++const REF_SPELLING = /&(?:#\d{1,7}|#[Xx][\dA-Fa-f]{1,6}|[A-Za-z][\dA-Za-z]{1,31});/y;
++
++const ASCII_PUNCT = /[!-/:-@[-`{-~]/;
+ 
+ type ValueChunk = { vs: number; rs: number; vl: number; rl: number };
+ 
+ /**
+- * Tile a text node's decoded `value` against its raw source slice. Backslash
+- * escapes (`\!` → `!`) and character references (`&amp;` → `&`) make the two
+- * drift apart; each source chunk — escape pair, character reference, or one
+- * plain character — carries its decoded length (2 UTF-16 units for astral
+- * numeric references, 1 otherwise; the HTML named set is all BMP). Returns
+- * the chunk tiling or `null` when no consistent tiling exists (e.g. a
+- * `&bogus;`-style spelling the parser left literal — `refs: false` retries
+- * with every reference treated as literal text).
++ * Tile a text node's decoded `value` against its raw source slice exactly the
++ * way the decoder walks it (`decodeString` is the decoder the remark pipeline
++ * itself applies): backslash escapes, RECOGNIZED character references —
++ * decoded length taken from the decoder, so astral named references like
++ * `&Afr;` need no assumptions — and unrecognized spellings (`&bogus;`) kept
++ * verbatim one-for-one. Every chunk's decode is checked against `value`; any
++ * mismatch returns null and the caller falls back to the decoded text.
+  */
+-function valueSourceChunks(
+-  value: string,
+-  raw: string,
+-  refs: boolean,
+-): ValueChunk[] | null {
++function valueSourceChunks(value: string, raw: string): ValueChunk[] | null {
+   const chunks: ValueChunk[] = [];
+   let vi = 0;
+   let si = 0;
++  const push = (vl: number, rl: number, decoded: string): boolean => {
++    if (value.slice(vi, vi + vl) !== decoded) return false;
++    chunks.push({ vs: vi, rs: si, vl, rl });
++    vi += vl;
++    si += rl;
++    return true;
++  };
+   while (si < raw.length) {
+-    if (vi >= value.length) return null;
+-    if (raw[si] === "\\" && si + 1 < raw.length && value[vi] === raw[si + 1]) {
+-      chunks.push({ vs: vi, rs: si, vl: 1, rl: 2 });
+-      vi += 1;
+-      si += 2;
++    if (
++      raw[si] === "\\" &&
++      si + 1 < raw.length &&
++      ASCII_PUNCT.test(raw[si + 1])
++    ) {
++      if (!push(1, 2, raw[si + 1])) return null;
+       continue;
+     }
+-    let ref: RegExpExecArray | null = null;
+-    if (refs) {
+-      REF_CHUNK.lastIndex = si;
+-      ref = REF_CHUNK.exec(raw);
+-    }
+-    if (ref) {
+-      const numeric = /^&#(?:[Xx]([\dA-Fa-f]+)|(\d+));$/.exec(ref[0]);
+-      const decodedUnits =
+-        numeric && Number.parseInt(numeric[1] ?? numeric[2] ?? "0", numeric[1] ? 16 : 10) > 0xffff
+-          ? 2
+-          : 1;
+-      if (vi + decodedUnits > value.length) return null;
+-      chunks.push({ vs: vi, rs: si, vl: decodedUnits, rl: ref[0].length });
+-      vi += decodedUnits;
+-      si += ref[0].length;
+-      continue;
++    if (raw[si] === "&") {
++      REF_SPELLING.lastIndex = si;
++      const ref = REF_SPELLING.exec(raw);
++      if (ref) {
++        const decoded = decodeString(ref[0]);
++        if (!push(decoded.length, ref[0].length, decoded)) return null;
++        continue;
++      }
+     }
+-    if (raw[si] !== value[vi]) return null;
+-    chunks.push({ vs: vi, rs: si, vl: 1, rl: 1 });
+-    vi += 1;
+-    si += 1;
++    if (!push(1, 1, raw[si])) return null;
+   }
+   return vi === value.length ? chunks : null;
+ }
+@@ -587,7 +582,9 @@ function valueSourceChunks(
+ /**
+  * The raw source spelling of `value.slice(valueFrom, valueTo)` of a text
+  * node — what the author literally typed, escapes and character references
+- * included. `null` when the value-to-source mapping cannot be recovered.
++ * included. Display-only: shape checks and resolution always use the decoded
++ * value. `null` when the value-to-source mapping cannot be recovered (the
++ * caller then shows the decoded text rather than guessing).
+  */
+ function rawSourceSliceOf(
+   node: MdNode,
+@@ -606,8 +603,7 @@ function rawSourceSliceOf(
+     return null;
+   }
+   const raw = source.slice(start, end);
+-  const chunks =
+-    valueSourceChunks(value, raw, true) ?? valueSourceChunks(value, raw, false);
++  const chunks = valueSourceChunks(value, raw);
+   if (!chunks) return null;
+   const boundaryAt = (target: number): number | null => {
+     for (const chunk of chunks) {
+@@ -728,11 +724,17 @@ function headingLinkNode(label: string, heading: string): MdNode {
+ 
+ /**
+  * `![[target#heading]]` becomes a custom element handled by the `note-embed`
+- * component (the embed card / inert chip). The typed target rides along as
+- * plain string properties; the component closes over the preview's own
+- * resolver and embed options.
++ * component (the embed card / inert chip). `typed` is the raw source spelling
++ * (display only); `decoded` is the parser's decoded inner text — every shape
++ * check and the resolution input run on it, so encoded delimiters
++ * (`&#124;` → `|`, `&#94;` → `^`) defer exactly like literal ones.
+  */
+-function noteEmbedNode(typed: string, target: string, heading: string): MdNode {
++function noteEmbedNode(
++  typed: string,
++  decoded: string,
++  target: string,
++  heading: string,
++): MdNode {
+   return {
+     type: "noteEmbed",
+     children: [{ type: "text", value: typed }],
+@@ -740,6 +742,7 @@ function noteEmbedNode(typed: string, target: string, heading: string): MdNode {
+       hName: "note-embed",
+       hProperties: {
+         "data-embed-typed": typed,
++        "data-embed-decoded": decoded,
+         "data-embed-target": target,
+         "data-embed-heading": heading,
+       },
+@@ -775,10 +778,10 @@ function splitTextNode(
+     }
+     // `![[...]]` is an embed when the `!` immediately before `[[` was not
+     // escaped. The `!` is consumed into the embed node so the rendered
+-    // output never shows it. `typed` recovers the inner text from SOURCE
+-    // OFFSETS — exactly as typed, escapes and character references included
+-    // (`![[No\!pe]]` → `No\!pe`); only the resolver input (`parsed`) is the
+-    // decoded, normalized form.
++    // output never shows it. Display (`typed`) recovers the inner text from
++    // SOURCE OFFSETS — exactly as typed — while shape checks and the resolver
++    // input (`decoded`, `parsed`) use the decoded value; the two concerns
++    // never mix (`![[No\!pe]]` shows `No\!pe` but checks `No!pe`).
+     const marker = open - 1;
+     const isEmbed =
+       allowEmbed &&
+@@ -792,7 +795,7 @@ function splitTextNode(
+     }
+     if (isEmbed) {
+       const typed = rawSourceSliceOf(node, source, open + 2, close) ?? inner;
+-      out.push(noteEmbedNode(typed, parsed.target, parsed.heading));
++      out.push(noteEmbedNode(typed, inner, parsed.target, parsed.heading));
+       cursor = close + 2;
+       emitted = cursor;
+       continue;
+@@ -1216,11 +1219,17 @@ function inertEmbedChip(typed: string, depth: number): ReactNode {
+ }
+ 
+ export type NoteEmbedProps = {
+-  /** The embed exactly as typed between `![[` and `]]`. */
++  /** The embed's inner text in raw source spelling — display only. */
+   typed: string;
+-  /** Target note part (before `#`), as typed; empty for `![[#heading]]`. */
++  /**
++   * The parser's decoded inner text. Shape checks (`^`/`|` deferral) and the
++   * resolution input run on THIS, so encoded delimiters (`&#124;`, `&#94;`)
++   * defer exactly like literal ones.
++   */
++  decoded: string;
++  /** Target note part (before `#`), decoded and normalized; empty for `![[#heading]]`. */
+   target: string;
+-  /** Heading part (after `#`), as typed; empty for whole-note embeds. */
++  /** Heading part (after `#`), decoded and normalized; empty for whole-note embeds. */
+   heading: string;
+   currentPath?: string;
+   /** The containing preview's embed options; the target renders at depth + 1. */
+@@ -1241,6 +1250,7 @@ export type NoteEmbedProps = {
+  */
+ export function NoteEmbed({
+   typed,
++  decoded,
+   target,
+   heading,
+   currentPath,
+@@ -1251,8 +1261,9 @@ export function NoteEmbed({
+   const targetDepth = embed.depth + 1;
+ 
+   // Deferred shapes are never resolved — a note literally named `note^id.md`
+-  // must not stand in for a block embed of `note`.
+-  const deferred = typed.includes("^") || typed.includes("|");
++  // must not stand in for a block embed of `note`. Checked on the DECODED
++  // text: `&#94;`/`&#124;` spell `^`/`|` and defer just like literals.
++  const deferred = decoded.includes("^") || decoded.includes("|");
+ 
+   let resolvedPath: string | null = null;
+   if (!deferred) {
+@@ -1436,6 +1447,7 @@ export function NotePreview({
+           return (
+             <NoteEmbed
+               typed={String(props["data-embed-typed"] ?? "")}
++              decoded={String(props["data-embed-decoded"] ?? "")}
+               target={String(props["data-embed-target"] ?? "")}
+               heading={String(props["data-embed-heading"] ?? "")}
+               currentPath={currentPath}
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 58866a2..3cf3294 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -861,7 +861,11 @@ function PaneBody({
+ 
+   const showPreview = (focused ? preview : internalPreview) && !!noteSource;
+   const showHistory = focused && historyOpen;
+-  const showRegion = focused ? regionAllowed : !!source;
++  // A retained document always keeps its editor mounted and visible: a null
++  // global note (an empty focused pane, an in-flight focus-switch load) only
++  // means the machinery contributes no chrome — it must never unmount the
++  // pane's editor and destroy its undo history.
++  const showRegion = focused ? regionAllowed || !!source : !!source;
+   const dirty =
+     source?.kind === "note"
+       ? noteDraft !== source.content
+@@ -3467,7 +3471,11 @@ export function XWorkspace({
+             </div>
+           </>
+         ) : (
+-          !form && (
++          // With no global note, the machinery contributes no chrome: a
++          // retained pane's editor below is the content, so the empty-state
++          // card only shows when the focused pane has no document at all.
++          !form &&
++          !focusedPane.path && (
+             <div className="editor-empty">
+               <span className="empty-glyph" aria-hidden="true">
+                 ▧
+diff --git a/src/components/notes/decorations.ts b/src/components/notes/decorations.ts
+index bc9a989..0653131 100644
+--- a/src/components/notes/decorations.ts
++++ b/src/components/notes/decorations.ts
+@@ -17,6 +17,7 @@ import {
+ } from "@lezer/markdown";
+ import { createElement } from "react";
+ import { createRoot, type Root } from "react-dom/client";
++import { decodeString } from "micromark-util-decode-string";
+ import { unified } from "unified";
+ import remarkGfm from "remark-gfm";
+ import remarkParse from "remark-parse";
+@@ -177,8 +178,10 @@ type MdNode = {
+ };
+ 
+ type EmbedText = Span & {
+-  /** The embed exactly as typed between `![[` and `]]`. */
++  /** The embed's inner text in raw source spelling — display only. */
+   typed: string;
++  /** The decoded inner text: shape checks and resolution run on it. */
++  decoded: string;
+   target: string;
+   heading: string;
+ };
+@@ -242,13 +245,18 @@ function remarkFacts(text: string): RemarkFacts {
+       continue;
+     }
+     const inner = match[1];
+-    const hash = inner.indexOf("#");
+-    const target = (hash === -1 ? inner : inner.slice(0, hash)).trim();
+-    const heading = hash === -1 ? "" : inner.slice(hash + 1).trim();
++    // Display keeps the raw spelling; the decoded text drives the shape
++    // checks and the resolution input (encoded `&#124;`/`&#94;` spell
++    // `|`/`^` and defer exactly like literals).
++    const decoded = decodeString(inner);
++    const hash = decoded.indexOf("#");
++    const target = (hash === -1 ? decoded : decoded.slice(0, hash)).trim();
++    const heading = hash === -1 ? "" : decoded.slice(hash + 1).trim();
+     embeds.push({
+       from,
+       to,
+       typed: inner,
++      decoded,
+       target,
+       heading,
+     });
+@@ -496,8 +504,10 @@ export function buildDecorations(
+ }
+ 
+ export type NoteEmbedWidgetSpec = {
+-  /** The embed exactly as typed between `![[` and `]]`. */
++  /** The embed's inner text in raw source spelling — display only. */
+   typed: string;
++  /** The decoded inner text: shape checks and resolution run on it. */
++  decoded: string;
+   target: string;
+   heading: string;
+   currentPath?: string;
+@@ -525,6 +535,7 @@ export class NoteEmbedWidget extends WidgetType {
+   eq(other: NoteEmbedWidget): boolean {
+     return (
+       other.spec.typed === this.spec.typed &&
++      other.spec.decoded === this.spec.decoded &&
+       other.spec.target === this.spec.target &&
+       other.spec.heading === this.spec.heading &&
+       other.spec.currentPath === this.spec.currentPath &&
+@@ -542,6 +553,7 @@ export class NoteEmbedWidget extends WidgetType {
+     this.root.render(
+       createElement(NoteEmbed, {
+         typed: spec.typed,
++        decoded: spec.decoded,
+         target: spec.target,
+         heading: spec.heading,
+         currentPath: spec.currentPath,
+@@ -606,6 +618,7 @@ export function buildEmbedBlocks(
+         block: true,
+         widget: new NoteEmbedWidget({
+           typed: embed.typed,
++          decoded: embed.decoded,
+           target: embed.target,
+           heading: embed.heading,
+           currentPath,
+diff --git a/src/components/notes/paneState.ts b/src/components/notes/paneState.ts
+index 17e56b9..79d2a18 100644
+--- a/src/components/notes/paneState.ts
++++ b/src/components/notes/paneState.ts
+@@ -141,6 +141,28 @@ function removeLeaf(tree: PaneSplitTree, paneId: string): PaneSplitTree | null {
+   return before ?? after;
+ }
+ 
++/**
++ * Derive the layout tree from a flat pane list (the `dir` spine: each pane
++ * sits relative to the pane before it, nested right-associatively). Public
++ * states can be built without the internal tree; before a split is inserted
++ * into one, the tree is derived from the COMPLETE existing list so every
++ * pane stays visible.
++ */
++function treeFromPanes(panes: readonly Pane[]): PaneSplitTree {
++  let node: PaneSplitTree = {
++    kind: "leaf",
++    paneId: panes[panes.length - 1].id,
++  };
++  for (let index = panes.length - 2; index >= 0; index -= 1) {
++    node = {
++      kind: "split",
++      dir: panes[index + 1].dir ?? "right",
++      children: [{ kind: "leaf", paneId: panes[index].id }, node],
++    };
++  }
++  return node;
++}
++
+ /**
+  * Split a pane in place: the new pane is inserted right after `paneId`,
+  * copies that pane's path (the split source), and becomes the focused pane.
+@@ -166,16 +188,12 @@ export function splitPane(
+       ...state.panes.slice(index + 1),
+     ],
+     activeId: pane.id,
+-    tree: state.tree
+-      ? insertSplit(state.tree, paneId, pane.id, dir)
+-      : {
+-          kind: "split",
+-          dir,
+-          children: [
+-            { kind: "leaf", paneId },
+-            { kind: "leaf", paneId: pane.id },
+-          ],
+-        },
++    tree: insertSplit(
++      state.tree ?? treeFromPanes(state.panes),
++      paneId,
++      pane.id,
++      dir,
++    ),
+   };
+ }
+ 
+@@ -265,19 +283,6 @@ function layoutFromTree(
+  */
+ export function paneLayout(state: PaneState): PaneLayoutNode | null {
+   const byId = new Map(state.panes.map((pane) => [pane.id, pane]));
+-  if (state.tree) return layoutFromTree(state.tree, byId);
+-  const panes = state.panes;
+-  if (panes.length === 0) return null;
+-  let node: PaneLayoutNode = {
+-    kind: "leaf",
+-    pane: panes[panes.length - 1],
+-  };
+-  for (let index = panes.length - 2; index >= 0; index -= 1) {
+-    node = {
+-      kind: "split",
+-      dir: panes[index + 1].dir ?? "right",
+-      children: [{ kind: "leaf", pane: panes[index] }, node],
+-    };
+-  }
+-  return node;
++  if (state.panes.length === 0) return null;
++  return layoutFromTree(state.tree ?? treeFromPanes(state.panes), byId);
+ }
+diff --git a/tests/note-embeds.test.tsx b/tests/note-embeds.test.tsx
+index 0feb94f..4d966fc 100644
+--- a/tests/note-embeds.test.tsx
++++ b/tests/note-embeds.test.tsx
+@@ -61,6 +61,7 @@ const NOTES = [
+   "S.md",
+   "T.md",
+   "No&pe.md",
++  "H^blk.md",
+ ];
+ 
+ /**
+@@ -81,6 +82,7 @@ const FILES: Record<string, string> = {
+   "S.md": "```\n# Secret\n```\n\nTitle\n=====\n\nSetext body\n",
+   "T.md": "T intro\n\n![[S#Secret]]\n\n![[S#Title]]\n",
+   "No&pe.md": "ampersand body\n",
++  "H^blk.md": "caret body\n",
+ };
+ 
+ const resolveNotePath = (target: string, context: { currentPath?: string }) =>
+@@ -363,6 +365,85 @@ describe("note embeds (![[...]])", () => {
+     });
+   });
+ 
++  test("encoded alias/block-ID shapes stay deferred (checks run on decoded text)", async () => {
++    // Both targets RESOLVE (B.md, H^blk.md exist) — only the deferred-shape
++    // check keeps them inert, and it must see `&#124;` → `|` and `&#94;` → `^`.
++    render(
++      <NotePreview
++        content={"![[B&#124;alias]]\n\n![[H&#94;blk]]"}
++        currentPath="A.md"
++        onOpenNote={() => {}}
++        resolveNotePath={resolveNotePath}
++        embed={{ depth: 0, maxDepth: 2, onOpenNote: () => {} }}
++      />,
++    );
++    const chips = await screen.findAllByTestId("embed-chip");
++    expect(chips).toHaveLength(2);
++    expect(document.querySelectorAll('[data-testid="note-embed"]')).toHaveLength(0);
++    // Display stays the raw source spelling.
++    expect(chips[0].textContent).toBe("embed: B&#124;alias");
++    expect(chips[1].textContent).toBe("embed: H&#94;blk");
++  });
++
++  test("CM widget defers encoded shapes and keeps raw display, exactly like the preview", async () => {
++    const parent = document.createElement("div");
++    document.body.appendChild(parent);
++    let view!: EditorView;
++    await act(async () => {
++      view = new EditorView({
++        state: EditorState.create({
++          // The embed sits on line 2: the widget stands down on the cursor's
++          // line (line 1), so the single-line-doc trap does not apply.
++          doc: "intro\n![[H&#94;blk]]\n",
++          extensions: [
++            noteDecorations,
++            noteDecorationContext.of({
++              linkSettings: settings,
++              notes: NOTES,
++              currentPath: "A.md",
++              onOpenNote: vi.fn(),
++            }),
++          ],
++        }),
++        parent,
++      });
++    });
++    try {
++      const chip = await screen.findByTestId("embed-chip");
++      expect(view.contentDOM.contains(chip)).toBe(true);
++      expect(chip.textContent).toBe("embed: H&#94;blk");
++      expect(
++        view.contentDOM.querySelector('[data-testid="note-embed"]'),
++      ).toBeNull();
++    } finally {
++      view.destroy();
++      parent.remove();
++    }
++  });
++
++  test("mixed spellings display exactly: recognized references raw, unrecognized verbatim", async () => {
++    const { container } = render(
++      <NotePreview
++        content={"![[No&amp;pe]] &bogus;\n\n![[No&Afr;pe]]"}
++        currentPath="A.md"
++        onOpenNote={() => {}}
++        resolveNotePath={() => null}
++        embed={{ depth: 0, maxDepth: 2, onOpenNote: () => {} }}
++      />,
++    );
++    const chips = await screen.findAllByTestId("embed-chip");
++    // A trailing unrecognized reference in the same text node must not leak
++    // into the embed's spelling, nor push it to the decoded fallback. (Root
++    // block siblings render with `\n` separators; strip those — they are
++    // renderer-internal, not content.)
++    expect(chips[0].textContent).toBe("embed: No&amp;pe");
++    expect(container.textContent?.replace(/\n/g, "")).toContain(
++      "No&amp;pe &bogus;",
++    );
++    // Named references are not all single-BMP: `&Afr;` is astral.
++    expect(chips[1].textContent).toBe("embed: No&Afr;pe");
++  });
++
+   test("embed cards lift out of paragraphs: valid nesting, no React warnings", async () => {
+     const consoleError = vi
+       .spyOn(console, "error")
+diff --git a/tests/notes-panes.test.tsx b/tests/notes-panes.test.tsx
+index 62ecd9f..f7b2358 100644
+--- a/tests/notes-panes.test.tsx
++++ b/tests/notes-panes.test.tsx
+@@ -34,6 +34,7 @@ import {
+   setActive,
+   splitPane,
+   type PaneLayoutNode,
++  type PaneState,
+ } from "../src/components/notes/paneState";
+ 
+ const h = vi.hoisted(() => ({
+@@ -326,6 +327,50 @@ describe("pane reducer", () => {
+     expect(collapsed.children[0].kind).toBe("leaf");
+     expect(collapsed.children[1].kind).toBe("leaf");
+   });
++
++  it("tree-less public state keeps every pane visible when splitting", () => {
++    // A valid public { panes, activeId } WITHOUT the optional internal tree.
++    const state: PaneState = {
++      panes: [
++        { id: "A", path: "Alpha.md" },
++        { id: "B", path: "Beta.md" },
++      ],
++      activeId: "A",
++    };
++    const next = splitPane(state, "A", "down");
++    expect(next.panes.map((pane) => pane.id)).toEqual([
++      "A",
++      next.activeId,
++      "B",
++    ]);
++
++    // The fallback tree derives from the COMPLETE existing layout before
++    // the split is inserted: B is preserved beside the A cell, and A with
++    // the new pane form the down split. Nothing disappears.
++    const layout = paneLayout(next) as Extract<
++      PaneLayoutNode,
++      { kind: "split" }
++    >;
++    expect(layout.kind).toBe("split");
++    expect(layout.dir).toBe("right");
++    expect(layout.children[1]).toEqual({
++      kind: "leaf",
++      pane: expect.objectContaining({ id: "B" }),
++    });
++    const left = layout.children[0] as Extract<
++      PaneLayoutNode,
++      { kind: "split" }
++    >;
++    expect(left.dir).toBe("down");
++    expect(left.children[0]).toEqual({
++      kind: "leaf",
++      pane: expect.objectContaining({ id: "A" }),
++    });
++    expect(left.children[1]).toEqual({
++      kind: "leaf",
++      pane: expect.objectContaining({ id: next.activeId }),
++    });
++  });
+ });
+ 
+ describe("TabBar", () => {
+@@ -643,4 +688,49 @@ describe("pane tree wiring", () => {
+     fireEvent.contextMenu(heading);
+     expect(await screen.findByRole("menu")).toBeTruthy();
+   });
++
++  it("a retained pane keeps its editor instance and undo across empty-pane focus moves", async () => {
++    const user = userEvent.setup();
++    render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
++    // Split the empty workspace and edit Beta in the focused pane.
++    openSplitMenu();
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
++    await user.click(await screen.findByRole("button", { name: "Beta.md" }));
++    await within(paneEl("pane-2")).findByRole("heading", { name: "Beta.md" });
++
++    const editor = within(paneEl("pane-2")).getByLabelText("Markdown editor");
++    const view = EditorView.findFromDOM(editor as HTMLElement) as EditorView;
++    expect(view).toBeTruthy();
++    act(() => {
++      view.dispatch({
++        changes: { from: view.state.doc.length, insert: " Edited" },
++        selection: { anchor: view.state.doc.length + " Edited".length },
++      });
++    });
++    expect(view.state.doc.toString()).toContain(" Edited");
++
++    // Interleave a focus move to the EMPTY pane: the global note becomes
++    // null. The retained pane's editor must survive it.
++    await user.click(screen.getAllByRole("tab", { name: "Empty" })[0]);
++    expect(
++      within(paneEl("pane-2")).getByLabelText("Markdown editor"),
++    ).toBeTruthy();
++
++    // Focus the retained pane back: even while its note is being re-loaded
++    // (global note still null), its editor instance never unmounts.
++    await user.click(screen.getAllByRole("tab", { name: "Beta.md" })[0]);
++    const again = within(paneEl("pane-2")).getByLabelText("Markdown editor");
++    expect(EditorView.findFromDOM(again as HTMLElement)).toBe(view);
++
++    // Real undo works after the round trip (it returned false when the
++    // editor had been replaced).
++    let undone = false;
++    act(() => {
++      undone = undo(view);
++    });
++    expect(undone).toBe(true);
++    expect(view.state.doc.toString()).toBe(h.contents["Beta.md"]);
++  });
+ });

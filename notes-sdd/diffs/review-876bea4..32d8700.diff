@@ -1,0 +1,1258 @@
+diff --git a/src/components/NotePreview.tsx b/src/components/NotePreview.tsx
+index f594475..4dd5cd3 100644
+--- a/src/components/NotePreview.tsx
++++ b/src/components/NotePreview.tsx
+@@ -10,6 +10,10 @@ import {
+ import Markdown, { type Components } from "react-markdown";
+ import remarkGfm from "remark-gfm";
+ import { isSafeNotePath } from "../navigation";
++import {
++  hideNoteHoverPreview,
++  showNoteHoverPreview,
++} from "./notes/HoverPreview";
+ import "./note-preview.css";
+ 
+ /**
+@@ -959,12 +963,59 @@ export function NotePreview({
+     onCreateNote(target);
+   }
+ 
++  /**
++   * Delegated hover hooks for the rendered links: every element carrying
++   * `data-wikilink-path` (resolved wikilinks and `.md` note links) starts the
++   * shared 350ms hover timer for its target note. Unresolved links carry no
++   * path and stay inert, and the note being previewed never previews itself.
++   * The popover is the single shared `HoverPreview` card; mouse-leave and
++   * Escape dismiss it.
++   */
++  function previewLinkHover(event: ReactMouseEvent<HTMLDivElement>) {
++    const element = (event.target as HTMLElement | null)?.closest?.(
++      "[data-wikilink-path]",
++    );
++    if (
++      !(element instanceof HTMLElement) ||
++      !event.currentTarget.contains(element)
++    ) {
++      return;
++    }
++    const path = element.getAttribute("data-wikilink-path");
++    if (!path) return;
++    showNoteHoverPreview({
++      path,
++      anchorRect: element.getBoundingClientRect(),
++      onOpen: (opened) => onOpenNote?.(opened),
++      currentPath,
++      source: element,
++    });
++  }
++
++  /** Leaving a hovered link (or the card itself) dismisses the popover. */
++  function dismissLinkHover(event: ReactMouseEvent<HTMLDivElement>) {
++    const element = (event.target as HTMLElement | null)?.closest?.(
++      "[data-wikilink-path]",
++    );
++    if (!element) return;
++    const next = event.relatedTarget as Element | null;
++    if (
++      next &&
++      (element.contains(next) || next.closest?.(".hover-preview"))
++    ) {
++      return;
++    }
++    hideNoteHoverPreview();
++  }
++
+   return (
+     <div
+       className="note-preview note-preview--rich"
+       data-testid="note-preview"
+       onClick={activateCreatePrompt}
+       onKeyDown={activateCreatePrompt}
++      onMouseOver={previewLinkHover}
++      onMouseOut={dismissLinkHover}
+     >
+       <Markdown
+         remarkPlugins={remarkPlugins}
+diff --git a/src/components/notes/HoverPreview.tsx b/src/components/notes/HoverPreview.tsx
+new file mode 100644
+index 0000000..f9fa2d2
+--- /dev/null
++++ b/src/components/notes/HoverPreview.tsx
+@@ -0,0 +1,282 @@
++import {
++  useEffect,
++  useLayoutEffect,
++  useRef,
++  useState,
++  type CSSProperties,
++} from "react";
++import { createRoot, type Root } from "react-dom/client";
++import { flushSync } from "react-dom";
++import NotePreview from "../NotePreview";
++
++/**
++ * Hover preview popover for note links (Notes Notion-UX plan).
++ *
++ * `HoverPreview({ path, anchorRect, onOpen })` is one ≤420px card anchored to
++ * the hovered link's viewport rect, rendering the target note's content via
++ * the existing `NotePreview` with bytes from the existing read API
++ * (`api.note` — the same call the note page uses, so it works in the browser
++ * demo too). The card appears after a 350ms hover timer; mouse-leave or
++ * Escape dismisses it; links to the note currently open never preview; the
++ * "Open" affordance calls `onOpen(path)`.
++ *
++ * `showNoteHoverPreview` / `hideNoteHoverPreview` drive ONE shared popover
++ * instance (a single lazily-created React root in `document.body`), so any
++ * number of preview surfaces — rendered `NotePreview`s and the CodeMirror
++ * hover hook in `decorations.ts` — replace the card instead of stacking.
++ */
++
++/** Geometry of the hovered link, as returned by `getBoundingClientRect`. */
++export type HoverAnchorRect = {
++  top: number;
++  left: number;
++  bottom: number;
++  right: number;
++  width: number;
++  height: number;
++};
++
++export type HoverPreviewProps = {
++  /** Workspace-relative path of the note to preview. */
++  path: string;
++  /** Viewport rect of the hovered link the card anchors to. */
++  anchorRect: HoverAnchorRect;
++  /** "Open" affordance: open this note in the app. */
++  onOpen: (path: string) => void;
++};
++
++/** The card is never wider than this. */
++export const HOVER_PREVIEW_MAX_WIDTH = 420;
++/** Hover must hold this long before the card appears. */
++export const HOVER_PREVIEW_DELAY_MS = 350;
++const EDGE_MARGIN = 8;
++
++/**
++ * Fixed position just below the anchor, clamped to the viewport: the card
++ * flips above the link when the space below is taken, and never leaves the
++ * window on either axis. Deterministic from the rect plus the measured card
++ * height (0 before first layout, which keeps the first paint anchored below).
++ */
++function clampedPosition(
++  rect: HoverAnchorRect,
++  cardHeight: number,
++): CSSProperties {
++  const viewportWidth = window.innerWidth;
++  const viewportHeight = window.innerHeight;
++  const width = Math.min(
++    HOVER_PREVIEW_MAX_WIDTH,
++    Math.max(0, viewportWidth - 2 * EDGE_MARGIN),
++  );
++  const left = Math.min(
++    Math.max(rect.left, EDGE_MARGIN),
++    Math.max(EDGE_MARGIN, viewportWidth - width - EDGE_MARGIN),
++  );
++  let top = rect.bottom + EDGE_MARGIN;
++  if (
++    top + cardHeight + EDGE_MARGIN > viewportHeight &&
++    rect.top - EDGE_MARGIN - cardHeight >= EDGE_MARGIN
++  ) {
++    top = rect.top - EDGE_MARGIN - cardHeight;
++  }
++  top = Math.min(
++    Math.max(top, EDGE_MARGIN),
++    Math.max(EDGE_MARGIN, viewportHeight - cardHeight - EDGE_MARGIN),
++  );
++  return {
++    position: "fixed",
++    left,
++    top,
++    maxWidth: HOVER_PREVIEW_MAX_WIDTH,
++  };
++}
++
++export function HoverPreview({ path, anchorRect, onOpen }: HoverPreviewProps) {
++  const cardRef = useRef<HTMLDivElement | null>(null);
++  const [cardHeight, setCardHeight] = useState(0);
++  const [state, setState] = useState<{
++    content: string | null;
++    error: string | null;
++  }>({ content: null, error: null });
++
++  useEffect(() => {
++    let cancelled = false;
++    setState({ content: null, error: null });
++    // The read API is imported lazily: `src/api` must not join this module's
++    // static import graph (`demo.ts` already imports `NotePreview`, so a
++    // static edge here would evaluate `isDemo` before test env stubs land).
++    void (async () => {
++      try {
++        const { api } = await import("../../api");
++        const note = await api.note(path);
++        if (!cancelled) setState({ content: note.content, error: null });
++      } catch {
++        if (!cancelled) {
++          setState({ content: null, error: `Could not load ${path}.` });
++        }
++      }
++    })();
++    return () => {
++      cancelled = true;
++    };
++  }, [path]);
++
++  // Re-clamp once the card has real height (flip above when below is taken).
++  useLayoutEffect(() => {
++    const height = cardRef.current?.offsetHeight ?? 0;
++    setCardHeight((previous) => (previous === height ? previous : height));
++  });
++
++  return (
++    <div
++      ref={cardRef}
++      className="hover-preview"
++      data-testid="hover-preview"
++      role="dialog"
++      aria-label={`Note preview: ${path}`}
++      style={clampedPosition(anchorRect, cardHeight)}
++      onMouseLeave={() => hideNoteHoverPreview()}
++    >
++      <div className="hover-preview__header">
++        <span className="hover-preview__path">{path}</span>
++        <button
++          type="button"
++          className="hover-preview__open"
++          onClick={() => {
++            hideNoteHoverPreview();
++            onOpen(path);
++          }}
++        >
++          Open
++        </button>
++      </div>
++      <div className="hover-preview__body">
++        {state.error !== null ? (
++          <p className="hover-preview__error">{state.error}</p>
++        ) : state.content === null ? (
++          <p className="hover-preview__loading">Loading preview…</p>
++        ) : (
++          <NotePreview content={state.content} currentPath={path} />
++        )}
++      </div>
++    </div>
++  );
++}
++
++type HoverRequest = {
++  path: string;
++  anchorRect: HoverAnchorRect;
++  onOpen: (path: string) => void;
++  /**
++   * The note currently open (previewed or edited). Links to it never preview
++   * — "the link's own note" rule — and callers pass it so the check lives in
++   * one place.
++   */
++  currentPath?: string;
++  /**
++   * The hovered element (or its stable surface root). When it leaves the
++   * document — surface unmounted, note re-rendered, editor destroyed — the
++   * hover is over and the card dismisses, so it can never outlive its link.
++   */
++  source: Element;
++};
++
++let host: HTMLElement | null = null;
++let root: Root | null = null;
++let timer: ReturnType<typeof setTimeout> | null = null;
++let pending: HoverRequest | null = null;
++let shown: HoverRequest | null = null;
++let observer: MutationObserver | null = null;
++
++function paint(): void {
++  // Synchronous with the hover/leave event so the card never lags the pointer
++  // (a scheduled concurrent render would leave a stale card on screen).
++  flushSync(() => {
++    root?.render(
++      shown ? (
++        <HoverPreview
++          path={shown.path}
++          anchorRect={shown.anchorRect}
++          onOpen={shown.onOpen}
++        />
++      ) : null,
++    );
++  });
++}
++
++function ensureRoot(): void {
++  if (root || typeof document === "undefined") return;
++  host = document.createElement("div");
++  host.className = "hover-preview-host";
++  document.body.appendChild(host);
++  root = createRoot(host);
++  // Escape dismisses wherever the pointer is (the card or the link).
++  document.addEventListener("keydown", (event) => {
++    if (event.key === "Escape") hideNoteHoverPreview();
++  });
++}
++
++/**
++ * When the hovered link leaves the document the hover is over: the surface
++ * unmounted, the note re-rendered or the editor was destroyed. Dismissing on
++ * detach keeps the shared card from ever outliving its anchor (a card that
++ * outlived its surface would also leak into unrelated screens and tests).
++ */
++function ensureObserver(): void {
++  if (
++    observer ||
++    typeof document === "undefined" ||
++    typeof MutationObserver === "undefined"
++  ) {
++    return;
++  }
++  observer = new MutationObserver(() => {
++    if (
++      (pending !== null && !pending.source.isConnected) ||
++      (shown !== null && !shown.source.isConnected)
++    ) {
++      hideNoteHoverPreview();
++    }
++  });
++  observer.observe(document.body, { childList: true, subtree: true });
++}
++
++/**
++ * Start (or restart) the 350ms hover timer for one link. A hover on the
++ * note's own link is ignored entirely, and any earlier pending hover is
++ * cancelled — the pointer moved. When the timer fires, the single shared card
++ * shows this request (replacing whatever it showed before).
++ */
++export function showNoteHoverPreview(request: HoverRequest): void {
++  if (typeof document === "undefined") return;
++  if (timer !== null) {
++    clearTimeout(timer);
++    timer = null;
++  }
++  pending = null;
++  if (request.currentPath !== undefined && request.path === request.currentPath) {
++    return;
++  }
++  ensureRoot();
++  ensureObserver();
++  pending = request;
++  timer = setTimeout(() => {
++    timer = null;
++    shown = pending;
++    paint();
++  }, HOVER_PREVIEW_DELAY_MS);
++}
++
++/** Cancel the pending hover and unmount the card (leave / Escape / open). */
++export function hideNoteHoverPreview(): void {
++  if (timer !== null) {
++    clearTimeout(timer);
++    timer = null;
++  }
++  pending = null;
++  if (shown !== null) {
++    shown = null;
++    paint();
++  }
++}
++
++export default HoverPreview;
+diff --git a/src/components/notes/decorations.ts b/src/components/notes/decorations.ts
+index d3a890e..3306c01 100644
+--- a/src/components/notes/decorations.ts
++++ b/src/components/notes/decorations.ts
+@@ -1,5 +1,5 @@
+ import type { Range, Text } from "@codemirror/state";
+-import { Facet } from "@codemirror/state";
++import { Facet, type Extension } from "@codemirror/state";
+ import {
+   Decoration,
+   EditorView,
+@@ -19,6 +19,10 @@ import remarkGfm from "remark-gfm";
+ import remarkParse from "remark-parse";
+ import type { WorkspaceLinkSettings } from "../../../shared/types";
+ import { resolveObsidianNotePath } from "../NotePreview";
++import {
++  hideNoteHoverPreview,
++  showNoteHoverPreview,
++} from "./HoverPreview";
+ 
+ /**
+  * Live-preview decorations for the note editor (Notion-look visuals as
+@@ -373,6 +377,11 @@ export type NoteDecorationConfig = {
+   linkSettings: WorkspaceLinkSettings | null;
+   notes: readonly string[];
+   currentPath?: string;
++  /**
++   * Where "Open" on a hover-preview card navigates. Optional: without it the
++   * card's Open affordance is inert (the preview itself still shows).
++   */
++  onOpenNote?: (path: string) => void;
+ };
+ 
+ const DEFAULT_NOTE_DECORATION_CONFIG: NoteDecorationConfig = {
+@@ -422,7 +431,66 @@ class NoteDecorationPlugin {
+   }
+ }
+ 
+-/** Mount point for the note editor's live-preview decorations. */
+-export const noteDecorations = ViewPlugin.fromClass(NoteDecorationPlugin, {
++/** The decoration half of `noteDecorations` (exported for focused mounts). */
++export const noteDecorationsPlugin = ViewPlugin.fromClass(NoteDecorationPlugin, {
+   decorations: (plugin) => plugin.decorations,
+ });
++
++/**
++ * Hover-preview hook for the editor. It reads the SAME `data-wikilink-path`
++ * spans `buildDecorations` derives — the remark-exclusion span model above —
++ * instead of re-scanning the document: whatever the decorations resolved is
++ * exactly what hover previews. Hovering the note being edited previews
++ * nothing; mouse-leave and Escape dismiss the shared card.
++ */
++const noteHoverPreview = EditorView.domEventHandlers({
++  mouseover(event, view) {
++    const element = hoveredLink(event, view);
++    const path = element?.getAttribute("data-wikilink-path");
++    if (!element || !path) return false;
++    const config = view.state.facet(noteDecorationContext);
++    showNoteHoverPreview({
++      path,
++      anchorRect: element.getBoundingClientRect(),
++      onOpen: (opened) => config.onOpenNote?.(opened),
++      currentPath: config.currentPath,
++      // The contentDOM outlives decoration rebuilds (the span itself is
++      // replaced whenever the cursor line changes), and detaches exactly when
++      // the editor goes away.
++      source: view.contentDOM,
++    });
++    return false;
++  },
++  mouseout(event, view) {
++    const element = hoveredLink(event, view);
++    if (!element) return false;
++    const next = event.relatedTarget as Element | null;
++    if (
++      next &&
++      (element.contains(next) || next.closest?.(".hover-preview"))
++    ) {
++      return false;
++    }
++    hideNoteHoverPreview();
++    return false;
++  },
++});
++
++/** The `data-wikilink-path` decoration span under the pointer, if any. */
++function hoveredLink(event: MouseEvent, view: EditorView): HTMLElement | null {
++  const element = (event.target as Element | null)?.closest?.(
++    "[data-wikilink-path]",
++  );
++  return element instanceof HTMLElement && view.contentDOM.contains(element)
++    ? element
++    : null;
++}
++
++/**
++ * Mount point for the note editor's live-preview decorations plus the
++ * hover-preview hook — one reference so the editor mounts both together.
++ */
++export const noteDecorations: Extension = [
++  noteDecorationsPlugin,
++  noteHoverPreview,
++];
+diff --git a/src/components/notes/gutter.ts b/src/components/notes/gutter.ts
+index b4f3a2d..0de1f2b 100644
+--- a/src/components/notes/gutter.ts
++++ b/src/components/notes/gutter.ts
+@@ -24,9 +24,11 @@ import {
+  * HTML5 drag handle that moves whole lines).
+  *
+  * The extension is additive and gutter-only: it registers one `gutter()`
+- * extension, one drop-indicator state field, and root-level drag event
+- * handlers. It claims NO keymap bindings, so the slash menu's `Prec.highest`
+- * keymap (T4) and the wikilink autocompletion keymap (T11) are untouched.
++ * extension, one drop-indicator state field, and drag event handlers on the
++ * two surfaces that own drag events (contentDOM via `EditorView.domEventHandlers`,
++ * the gutter via the gutter's own handlers). It claims NO keymap bindings,
++ * so the slash menu's `Prec.highest` keymap (T4) and the wikilink
++ * autocompletion keymap (T11) are untouched.
+  *
+  * `moveLines` is the pure core of the drag: given the drag selection and a
+  * target gap it returns the transaction spec that moves the whole line
+@@ -117,15 +119,17 @@ export function moveLines(
+     delta = gapPos - blockStart;
+   }
+ 
+-  // A selection that swallowed the block's trailing line break keeps it
+-  // (the break travels with the block), except when the block lands at the
+-  // very end of a document without one — then the offsets clamp.
+-  const breaks = end === blockEnd + 1 && end > start ? 1 : 0;
++  // Both endpoints map rigidly with the block: a selection that swallowed
++  // the block's trailing line break already includes that break inside
++  // `head - blockStart`, so it lands on the break after the block in its new
++  // spot without any extra adjustment. The only exception is a block that
++  // lands at the very end of a document without a trailing break — then the
++  // clamps trim the endpoint to the document.
+   return {
+     changes: [{ from: spanFrom, to: spanTo, insert }],
+     selection: EditorSelection.range(
+       clamp(anchor + delta, 0, doc.length),
+-      clamp(head + delta + breaks, 0, doc.length),
++      clamp(head + delta, 0, doc.length),
+     ),
+   };
+ }
+@@ -294,6 +298,29 @@ function dragBlockFor(view: EditorView, lineNumber: number): DragBlock {
+   return { from: doc.line(lineNumber).from, to: doc.line(lineNumber).to };
+ }
+ 
++/**
++ * Origin stamp for drag payloads: a per-view identity, so a drop carrying
++ * another editor's payload is rejected and the feature stays scoped to its
++ * originating view (an actual cross-editor move contract is a possible
++ * future feature, deliberately out of scope here).
++ */
++let viewCounter = 0;
++const viewIds = new WeakMap<EditorView, string>();
++
++function viewId(view: EditorView): string {
++  let id = viewIds.get(view);
++  if (!id) {
++    id = `note-gutter-view-${++viewCounter}`;
++    viewIds.set(view, id);
++  }
++  return id;
++}
++
++/** The drag payload: the source block plus the originating view's identity. */
++interface DragPayload extends DragBlock {
++  origin: string;
++}
++
+ function startLineDrag(
+   view: EditorView,
+   lineNumber: number,
+@@ -305,9 +332,13 @@ function startLineDrag(
+   }
+   const block = dragBlockFor(view, lineNumber);
+   pendingDrag.set(view, block);
+-  // The MIME payload also covers drops onto another editor view.
++  // The stamped payload also covers drops landing over another editor view
++  // — where it is rejected as foreign (see `classifyDrag`).
+   try {
+-    event.dataTransfer?.setData(DRAG_MIME, JSON.stringify(block));
++    event.dataTransfer?.setData(
++      DRAG_MIME,
++      JSON.stringify({ ...block, origin: viewId(view) }),
++    );
+     if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+   } catch {
+     // Some browsers throw on unusual payload types; the in-view WeakMap
+@@ -322,24 +353,46 @@ function endLineDrag(view: EditorView): void {
+   }
+ }
+ 
+-function parseDragBlock(data: DataTransfer | null): DragBlock | null {
++function parseDragPayload(data: DataTransfer | null): DragPayload | null {
+   const raw = data?.getData(DRAG_MIME);
+   if (!raw) return null;
+   try {
+-    const parsed = JSON.parse(raw) as Partial<DragBlock>;
+-    if (typeof parsed.from === "number" && typeof parsed.to === "number") {
+-      return { from: parsed.from, to: parsed.to };
++    const parsed = JSON.parse(raw) as Partial<DragPayload>;
++    if (
++      typeof parsed.from === "number" &&
++      typeof parsed.to === "number" &&
++      typeof parsed.origin === "string"
++    ) {
++      return { from: parsed.from, to: parsed.to, origin: parsed.origin };
+     }
+   } catch {
+-    // Malformed payload: not our drag.
++    // Malformed payload: classified by MIME type below.
+   }
+   return null;
+ }
+ 
+-/** A gutter drag is active for this drop target (ours, not an external drop). */
+-function dragActive(view: EditorView, event: DragEvent): boolean {
+-  if (pendingDrag.has(view)) return true;
+-  return Array.from(event.dataTransfer?.types ?? []).includes(DRAG_MIME);
++/** What kind of gutter drag is over this view. */
++type DragKind =
++  /** Not a gutter drag: the event stays with CodeMirror/browser defaults. */
++  | "none"
++  /** Started in THIS view: show the drop target, move on drop. */
++  | "local"
++  /**
++   * Our drag but from another editor view (or a malformed payload carrying
++   * our MIME type): claim and swallow it, so nothing moves in either editor.
++   */
++  | "foreign";
++
++function classifyDrag(view: EditorView, event: DragEvent): DragKind {
++  const payload = parseDragPayload(event.dataTransfer);
++  if (payload) return payload.origin === viewId(view) ? "local" : "foreign";
++  // No readable payload: a same-view drag whose `setData` was refused is
++  // still tracked in `pendingDrag`; anything else carrying our MIME type is
++  // treated as foreign so it can never move text.
++  if (pendingDrag.has(view)) return "local";
++  return Array.from(event.dataTransfer?.types ?? []).includes(DRAG_MIME)
++    ? "foreign"
++    : "none";
+ }
+ 
+ /**
+@@ -356,33 +409,57 @@ function gapAtY(view: EditorView, clientY: number): number {
+   return clamp(gap, 0, doc.lines);
+ }
+ 
+-/** Event handlers on the editor root: native HTML5 dnd driving `moveLines`. */
+-const dragHandlers = EditorView.domEventHandlers({
++/**
++ * The shared drop pipeline, reached from two surfaces: the content-level
++ * `EditorView.domEventHandlers` below (CodeMirror attaches those to
++ * `contentDOM` only) and the gutter's own `domEventHandlers` (the gutter
++ * sits outside `contentDOM`, where content-level handlers never see it).
++ */
++function handleDragOver(view: EditorView, event: DragEvent): boolean {
++  const kind = classifyDrag(view, event);
++  if (kind === "none") return false;
++  event.preventDefault();
++  if (event.dataTransfer) {
++    event.dataTransfer.dropEffect = kind === "local" ? "move" : "none";
++  }
++  if (kind === "foreign") return true; // rejected: no indicator, no drop
++  const gap = gapAtY(view, event.clientY);
++  if (view.state.field(dropTargetField, false) !== gap) {
++    view.dispatch({ effects: setDropTarget.of(gap) });
++  }
++  return true;
++}
++
++function handleDrop(view: EditorView, event: DragEvent): boolean {
++  const kind = classifyDrag(view, event);
++  if (kind === "none") return false;
++  event.preventDefault();
++  // The drag is ours: claim it even when nothing may move, so a foreign
++  // payload can never fall through to CodeMirror's default text dropping.
++  view.dispatch({ effects: setDropTarget.of(null) });
++  const block =
++    kind === "local"
++      ? (pendingDrag.get(view) ?? parseDragPayload(event.dataTransfer))
++      : null;
++  pendingDrag.delete(view);
++  if (!block || view.state.readOnly) return true;
++  const { changes, selection } = moveLines(
++    view.state.doc,
++    block.from,
++    block.to,
++    gapAtY(view, event.clientY),
++  );
++  view.dispatch({ changes, selection, userEvent: "move.drop" });
++  return true;
++}
++
++/** Content-surface handlers: `EditorView.domEventHandlers` binds to contentDOM. */
++const contentDragHandlers = EditorView.domEventHandlers({
+   dragover(event: DragEvent, view: EditorView) {
+-    if (!dragActive(view, event)) return false;
+-    event.preventDefault();
+-    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+-    const gap = gapAtY(view, event.clientY);
+-    if (view.state.field(dropTargetField, false) !== gap) {
+-      view.dispatch({ effects: setDropTarget.of(gap) });
+-    }
+-    return true;
++    return handleDragOver(view, event);
+   },
+   drop(event: DragEvent, view: EditorView) {
+-    const block = pendingDrag.get(view) ?? parseDragBlock(event.dataTransfer);
+-    pendingDrag.delete(view);
+-    if (!block) return false;
+-    event.preventDefault();
+-    view.dispatch({ effects: setDropTarget.of(null) });
+-    if (view.state.readOnly) return true;
+-    const { changes, selection } = moveLines(
+-      view.state.doc,
+-      block.from,
+-      block.to,
+-      gapAtY(view, event.clientY),
+-    );
+-    view.dispatch({ changes, selection, userEvent: "move.drop" });
+-    return true;
++    return handleDrop(view, event);
+   },
+   dragend(_event: DragEvent, view: EditorView) {
+     endLineDrag(view);
+@@ -399,6 +476,16 @@ export const noteGutter: Extension = [
+   dropIndicatorPlugin,
+   gutter({
+     class: "note-gutter",
++    // The gutter sits outside `contentDOM`, where `EditorView.domEventHandlers`
++    // attach, so its events need their own forwarders into the same pipeline.
++    domEventHandlers: {
++      dragover: (view, _line, event) => handleDragOver(view, event as DragEvent),
++      drop: (view, _line, event) => handleDrop(view, event as DragEvent),
++      dragend: (view) => {
++        endLineDrag(view);
++        return false;
++      },
++    },
+     lineMarker(view, line: BlockInfo) {
+       // Read-only renders nothing: no handles, no gutter width. Markers
+       // re-run on doc changes and read-only flips (see `lineMarkerChange`),
+@@ -413,5 +500,5 @@ export const noteGutter: Extension = [
+       );
+     },
+   }),
+-  dragHandlers,
++  contentDragHandlers,
+ ];
+diff --git a/src/styles.css b/src/styles.css
+index ded01f2..cf4cb41 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -917,6 +917,66 @@
+     background: var(--selected);
+     color: var(--text);
+   }
++  /* Hover preview popover (src/components/notes/HoverPreview.tsx): the single
++     shared card shown after 350ms hovering a resolved note link — in the
++     preview and in the editor. Capped at 420px wide (the component clamps the
++     fixed position to the viewport). Token vars only — no hard-coded colors. */
++  .hover-preview {
++    position: fixed;
++    z-index: 70;
++    width: max-content;
++    max-width: 420px;
++    max-height: 320px;
++    overflow-y: auto;
++    border: 1px solid var(--border);
++    border-radius: 10px;
++    background: var(--raised);
++    color: var(--text);
++  }
++  .hover-preview__header {
++    display: flex;
++    align-items: center;
++    justify-content: space-between;
++    gap: 10px;
++    padding: 8px 10px;
++    border-bottom: 1px solid var(--border);
++  }
++  .hover-preview__path {
++    color: var(--muted);
++    font-size: 10px;
++    overflow-wrap: anywhere;
++  }
++  .hover-preview__open {
++    min-height: 26px;
++    padding: 4px 10px;
++    border: 1px solid var(--border);
++    border-radius: 6px;
++    background: var(--accent-fill);
++    color: var(--text);
++    font-size: 10px;
++    cursor: pointer;
++  }
++  .hover-preview__open:hover {
++    background: var(--accent-strong);
++  }
++  .hover-preview__body {
++    padding: 4px 12px 10px;
++  }
++  /* The card's own note rendering reuses the preview styles at card scale. */
++  .hover-preview__body .note-preview {
++    flex: none;
++    min-height: 0;
++    padding: 8px 2px;
++  }
++  .hover-preview__loading,
++  .hover-preview__error {
++    padding: 10px 2px;
++    color: var(--muted);
++    font-size: 11px;
++  }
++  .hover-preview__error {
++    color: var(--red);
++  }
+   .note-preview {
+     padding: 28px;
+     flex: 1;
+diff --git a/tests/note-gutter.test.ts b/tests/note-gutter.test.ts
+index 16b1f61..34501cc 100644
+--- a/tests/note-gutter.test.ts
++++ b/tests/note-gutter.test.ts
+@@ -53,6 +53,16 @@ function applyMove(doc: string, from: number, to: number, targetLine: number) {
+   };
+ }
+ 
++/** Mount one NoteEditor and hand back its onChange spy and CM view. */
++function mount(value: string, props: Record<string, unknown> = {}) {
++  const onChange = vi.fn();
++  render(createElement(NoteEditor, { value, onChange, ...props }));
++  const content = document.querySelector(".cm-content") as HTMLElement;
++  const view = EditorView.findFromDOM(content);
++  expect(view).toBeTruthy();
++  return { onChange, view: view as EditorView };
++}
++
+ describe("moveLines (pure)", () => {
+   test("moves line 2 to after line 4 on a 5-line doc, selection lands on the moved line", () => {
+     const state = EditorState.create({ doc: FIVE });
+@@ -122,18 +132,36 @@ describe("moveLines (pure)", () => {
+     expect(after.doc.lineAt(result.selection.head).text).toBe("beta");
+     expect(result.selection.head - after.doc.line(3).from).toBe(2);
+   });
++
++  // Round-1 regression: [2, 4) selects "2\n" — the block's trailing line
++  // break is inside the selection, and it must map with the block instead of
++  // being counted twice.
++  test("a selection swallowing the block's trailing newline keeps exactly it", () => {
++    const result = applyMove(FIVE, 2, 4, 4);
++    expect(result.text).toBe("1\n3\n4\n2\n5");
++    expect(result.moved).toBe("2\n");
++    expect(result.selection.anchor).toBe(6);
++    expect(result.selection.head).toBe(8);
++  });
++
++  // Round-1 regression: the same selection taken backwards must map its
++  // endpoints the same way (only the direction differs).
++  test("a reversed selection with a trailing newline maps symmetrically", () => {
++    const result = applyMove(FIVE, 4, 2, 4);
++    expect(result.text).toBe("1\n3\n4\n2\n5");
++    expect(result.moved).toBe("2\n");
++    expect(result.selection.anchor).toBe(8);
++    expect(result.selection.head).toBe(6);
++  });
++
++  test("swallowed newline clamps when the block lands at a newline-less end", () => {
++    const result = applyMove("1\n2\n3", 0, 2, 3); // "1\n" to after line 3
++    expect(result.text).toBe("2\n3\n1");
++    expect(result.moved).toBe("1");
++  });
+ });
+ 
+ describe("gutter DOM (smoke)", () => {
+-  function mount(value: string, props: Record<string, unknown> = {}) {
+-    const onChange = vi.fn();
+-    render(createElement(NoteEditor, { value, onChange, ...props }));
+-    const content = document.querySelector(".cm-content") as HTMLElement;
+-    const view = EditorView.findFromDOM(content);
+-    expect(view).toBeTruthy();
+-    return { onChange, view: view as EditorView };
+-  }
+-
+   /** The rendered `+` handle for `line` (1-based), by `data-line`. */
+   function addHandle(line: number): HTMLElement | null {
+     return document.querySelector(
+@@ -215,3 +243,119 @@ describe("gutter DOM (smoke)", () => {
+     expect(view.state.field(dropTargetField)).toBeNull();
+   });
+ });
++
++/** Minimal DataTransfer stand-in (jsdom has no drag data store). */
++function fakeDataTransfer() {
++  const store = new Map<string, string>();
++  return {
++    types: [] as string[],
++    effectAllowed: "uninitialized",
++    dropEffect: "none",
++    setData(type: string, value: string) {
++      store.set(type, value);
++      if (!this.types.includes(type)) this.types.push(type);
++    },
++    getData(type: string) {
++      return store.get(type) ?? "";
++    },
++  };
++}
++
++/** A drag event carrying `dataTransfer` (jsdom cannot build DragEvent). */
++function dragEvent(
++  type: string,
++  dataTransfer: unknown,
++  clientY = 0,
++): MouseEvent {
++  const event = new MouseEvent(type, {
++    bubbles: true,
++    cancelable: true,
++    clientY,
++  });
++  Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
++  return event;
++}
++
++/**
++ * Expected document after moving lines `from..to` to the gap after `gap` —
++ * a plain string rotation, deliberately independent of `moveLines`.
++ */
++function rotated(doc: string, from: number, to: number, gap: number): string {
++  if (gap >= from - 1 && gap <= to) return doc; // onto itself: no-op
++  const lines = doc.split("\n");
++  const block = lines.splice(from - 1, to - from + 1);
++  const insertAt = gap > to ? gap - (to - from + 1) : gap;
++  lines.splice(insertAt, 0, ...block);
++  return lines.join("\n");
++}
++
++describe("gutter drag pipeline (round-1 regressions)", () => {
++  test("a drop targeted at the gutter moves the line", () => {
++    const { onChange, view } = mount(FIVE);
++    const handle = document.querySelector(
++      '.note-gutter__drag[data-line="3"]',
++    ) as HTMLElement;
++    const dt = fakeDataTransfer();
++    handle.dispatchEvent(dragEvent("dragstart", dt));
++    // The gutter is outside contentDOM, where `EditorView.domEventHandlers`
++    // attach — the gutter's own handlers must forward these.
++    const gutterEl = document.querySelector(
++      ".cm-gutter.note-gutter",
++    ) as HTMLElement;
++    gutterEl.dispatchEvent(dragEvent("dragover", dt, 0));
++    const gap = view.state.field(dropTargetField);
++    expect(gap).not.toBeNull();
++    gutterEl.dispatchEvent(dragEvent("drop", dt, 0));
++    expect(onChange).toHaveBeenCalledWith(rotated(FIVE, 3, 3, gap as number));
++    expect(view.state.doc.toString()).toBe(rotated(FIVE, 3, 3, gap as number));
++    expect(view.state.field(dropTargetField)).toBeNull();
++  });
++
++  test("a drop carrying a foreign editor's payload is a no-op on both editors", () => {
++    const onChangeA = vi.fn();
++    const onChangeB = vi.fn();
++    const a = render(
++      createElement(NoteEditor, { value: FIVE, onChange: onChangeA }),
++    );
++    const b = render(
++      createElement(NoteEditor, {
++        value: "ONE\nTWO\nTHREE",
++        onChange: onChangeB,
++      }),
++    );
++    const viewA = EditorView.findFromDOM(
++      a.container.querySelector(".cm-content") as HTMLElement,
++    ) as EditorView;
++    const viewB = EditorView.findFromDOM(
++      b.container.querySelector(".cm-content") as HTMLElement,
++    ) as EditorView;
++
++    // Drag starts in editor A.
++    const handle = a.container.querySelector(
++      '.note-gutter__drag[data-line="2"]',
++    ) as HTMLElement;
++    const dtA = fakeDataTransfer();
++    handle.dispatchEvent(dragEvent("dragstart", dtA));
++
++    // Editor B receives A's payload (a different origin identity) over its
++    // content — the surface where the content-level handlers fire — and then
++    // over its gutter.
++    const dtB = fakeDataTransfer();
++    for (const type of dtA.types) dtB.setData(type, dtA.getData(type));
++    const contentB = b.container.querySelector(".cm-content") as HTMLElement;
++    contentB.dispatchEvent(dragEvent("dragover", dtB, 0));
++    expect(viewB.state.field(dropTargetField)).toBeNull(); // no foreign target
++    contentB.dispatchEvent(dragEvent("drop", dtB, 0));
++    const gutterB = b.container.querySelector(
++      ".cm-gutter.note-gutter",
++    ) as HTMLElement;
++    gutterB.dispatchEvent(dragEvent("dragover", dtB, 0));
++    expect(viewB.state.field(dropTargetField)).toBeNull();
++    gutterB.dispatchEvent(dragEvent("drop", dtB, 0));
++
++    expect(onChangeB).not.toHaveBeenCalled();
++    expect(viewB.state.doc.toString()).toBe("ONE\nTWO\nTHREE");
++    expect(onChangeA).not.toHaveBeenCalled();
++    expect(viewA.state.doc.toString()).toBe(FIVE);
++  });
++});
+diff --git a/tests/note-hover-preview.test.tsx b/tests/note-hover-preview.test.tsx
+new file mode 100644
+index 0000000..b0d4e74
+--- /dev/null
++++ b/tests/note-hover-preview.test.tsx
+@@ -0,0 +1,278 @@
++// @vitest-environment jsdom
++/**
++ * Task 12 — hover preview popover on links (Notes Notion-UX plan).
++ *
++ * Contract under test: hovering a resolved link (rendered preview or editor
++ * decoration) starts ONE 350ms timer — at 349ms nothing renders, at 350ms a
++ * card (≤420px wide, position clamped to the viewport) renders the target
++ * note's content through the existing `NotePreview`, with the note bytes
++ * coming from the existing read API (`api.note`). Mouse-leave and Escape
++ * unmount the card; a link to the note currently open never previews;
++ * unresolved links are inert; one shared popover instance replaces the card
++ * instead of stacking.
++ */
++import React, { act } from "react";
++import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { EditorView } from "@codemirror/view";
++import type { WorkspaceLinkSettings } from "../shared/types";
++import NotePreview from "../src/components/NotePreview";
++import HoverPreview, {
++  HOVER_PREVIEW_DELAY_MS,
++  hideNoteHoverPreview,
++} from "../src/components/notes/HoverPreview";
++import {
++  noteDecorationContext,
++  noteDecorations,
++} from "../src/components/notes/decorations";
++import { api } from "../src/api";
++
++vi.mock("../src/api", () => ({
++  api: { note: vi.fn() },
++  isDemo: false,
++}));
++
++const noteMock = vi.mocked(api.note);
++
++const settings: WorkspaceLinkSettings = {
++  workspaceId: "ws-hover",
++  useMarkdownLinks: false,
++  newLinkFormat: "shortest",
++  source: "obsidian",
++  detail: "fixed test fixture",
++};
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  noteMock.mockReset();
++  noteMock.mockImplementation(async (path: string) => ({
++    path,
++    revision: "rev-hover",
++    content: `# ${path}\n\nFirst line of ${path}.\n\nSecond line of ${path}.`,
++  }));
++});
++
++afterEach(() => {
++  hideNoteHoverPreview();
++  cleanup();
++  vi.useRealTimers();
++});
++
++/** Preview with one link per hover rule: other note, own note, unresolved. */
++function renderPreview(currentPath = "Index.md") {
++  return render(
++    <NotePreview
++      content={"See [[Target]] and [[Other]] and [[Self]] and [[Nope]] here."}
++      currentPath={currentPath}
++      onOpenNote={() => {}}
++      resolveNotePath={(target) =>
++        target === "Target"
++          ? "Target.md"
++          : target === "Other"
++            ? "Other.md"
++            : target === "Self"
++              ? "Index.md"
++              : null
++      }
++    />,
++  );
++}
++
++function link(path: string): HTMLElement {
++  const element = document.querySelector(`[data-wikilink-path="${path}"]`);
++  expect(element, `link to ${path} rendered`).toBeTruthy();
++  return element as HTMLElement;
++}
++
++describe("HoverPreview — the shared hover card", () => {
++  test("appears only after the 350ms hover delay and shows the mocked note's first lines", async () => {
++    renderPreview();
++    fireEvent.mouseOver(link("Target.md"));
++    act(() => {
++      vi.advanceTimersByTime(349);
++    });
++    expect(screen.queryByTestId("hover-preview")).toBeNull();
++    act(() => {
++      vi.advanceTimersByTime(1);
++    });
++    expect(screen.getByTestId("hover-preview")).toBeTruthy();
++    await act(async () => {});
++    expect(screen.getByText("First line of Target.md.")).toBeTruthy();
++    expect(noteMock).toHaveBeenCalledWith("Target.md");
++    expect(HOVER_PREVIEW_DELAY_MS).toBe(350);
++  });
++
++  test("mouse-leave unmounts the card", () => {
++    renderPreview();
++    fireEvent.mouseOver(link("Target.md"));
++    act(() => {
++      vi.advanceTimersByTime(350);
++    });
++    expect(screen.getByTestId("hover-preview")).toBeTruthy();
++    act(() => {
++      fireEvent.mouseOut(link("Target.md"), { relatedTarget: document.body });
++    });
++    expect(screen.queryByTestId("hover-preview")).toBeNull();
++  });
++
++  test("Escape unmounts the card", () => {
++    renderPreview();
++    fireEvent.mouseOver(link("Target.md"));
++    act(() => {
++      vi.advanceTimersByTime(350);
++    });
++    expect(screen.getByTestId("hover-preview")).toBeTruthy();
++    act(() => {
++      fireEvent.keyDown(document, { key: "Escape" });
++    });
++    expect(screen.queryByTestId("hover-preview")).toBeNull();
++  });
++
++  test("never previews the link's own note", () => {
++    renderPreview("Index.md");
++    fireEvent.mouseOver(link("Index.md"));
++    act(() => {
++      vi.advanceTimersByTime(350);
++    });
++    expect(screen.queryByTestId("hover-preview")).toBeNull();
++  });
++
++  test("unresolved wikilinks are inert: no timer, no card", () => {
++    renderPreview();
++    const unresolved = document.querySelector('[data-unresolved="true"]');
++    expect(unresolved).toBeTruthy();
++    fireEvent.mouseOver(unresolved as HTMLElement);
++    act(() => {
++      vi.advanceTimersByTime(350);
++    });
++    expect(screen.queryByTestId("hover-preview")).toBeNull();
++  });
++
++  test("the Open affordance hands the link's path to onOpen", () => {
++    const onOpen = vi.fn();
++    render(
++      <NotePreview
++        content={"See [[Target]]."}
++        currentPath="Index.md"
++        onOpenNote={onOpen}
++        resolveNotePath={() => "Target.md"}
++      />,
++    );
++    fireEvent.mouseOver(link("Target.md"));
++    act(() => {
++      vi.advanceTimersByTime(350);
++    });
++    fireEvent.click(screen.getByRole("button", { name: "Open" }));
++    expect(onOpen).toHaveBeenCalledWith("Target.md");
++    expect(screen.queryByTestId("hover-preview")).toBeNull();
++  });
++
++  test("one shared popover: a second hover replaces the card instead of stacking", async () => {
++    renderPreview();
++    fireEvent.mouseOver(link("Target.md"));
++    act(() => {
++      vi.advanceTimersByTime(350);
++    });
++    expect(screen.getAllByTestId("hover-preview")).toHaveLength(1);
++    fireEvent.mouseOver(link("Other.md"));
++    act(() => {
++      vi.advanceTimersByTime(350);
++    });
++    expect(screen.getAllByTestId("hover-preview")).toHaveLength(1);
++    await act(async () => {});
++    expect(screen.getByText("First line of Other.md.")).toBeTruthy();
++    expect(screen.queryByText("First line of Target.md.")).toBeNull();
++  });
++
++  test("the card is capped at 420px wide and clamped inside the viewport", async () => {
++    render(
++      <HoverPreview
++        path="Target.md"
++        anchorRect={{
++          top: 750,
++          left: 2000,
++          bottom: 770,
++          right: 2020,
++          width: 20,
++          height: 20,
++        }}
++        onOpen={() => {}}
++      />,
++    );
++    const card = screen.getByTestId("hover-preview") as HTMLElement;
++    expect(card.style.maxWidth).toBe("420px");
++    const left = Number.parseFloat(card.style.left);
++    const top = Number.parseFloat(card.style.top);
++    expect(left).toBeGreaterThanOrEqual(0);
++    expect(left).toBeLessThanOrEqual(window.innerWidth - 420 - 8);
++    expect(top).toBeGreaterThanOrEqual(0);
++    expect(top).toBeLessThanOrEqual(window.innerHeight - 8);
++    await act(async () => {});
++    expect(screen.getByText("First line of Target.md.")).toBeTruthy();
++  });
++});
++
++describe("editor hover hook (decorations.ts)", () => {
++  function mountEditor(currentPath: string): {
++    view: EditorView;
++    parent: HTMLElement;
++  } {
++    const parent = document.createElement("div");
++    document.body.appendChild(parent);
++    const view = new EditorView({
++      doc: "See [[Alpha]] here.",
++      extensions: [
++        noteDecorations,
++        noteDecorationContext.of({
++          linkSettings: settings,
++          notes: ["Alpha.md"],
++          currentPath,
++        }),
++      ],
++      parent,
++    });
++    return { view, parent };
++  }
++
++  test("previews from the decoration spans — 349ms nothing, 350ms the card", async () => {
++    const { view, parent } = mountEditor("Index.md");
++    try {
++      const span = parent.querySelector(".note-cm__wikilink--resolved");
++      expect(span).toBeTruthy();
++      expect(span?.getAttribute("data-wikilink-path")).toBe("Alpha.md");
++      fireEvent.mouseOver(span as HTMLElement);
++      act(() => {
++        vi.advanceTimersByTime(349);
++      });
++      expect(screen.queryByTestId("hover-preview")).toBeNull();
++      act(() => {
++        vi.advanceTimersByTime(1);
++      });
++      expect(screen.getByTestId("hover-preview")).toBeTruthy();
++      await act(async () => {});
++      expect(screen.getByText("First line of Alpha.md.")).toBeTruthy();
++      expect(noteMock).toHaveBeenCalledWith("Alpha.md");
++    } finally {
++      hideNoteHoverPreview();
++      view.destroy();
++      parent.remove();
++    }
++  });
++
++  test("never previews the note being edited", () => {
++    const { view, parent } = mountEditor("Alpha.md");
++    try {
++      const span = parent.querySelector(".note-cm__wikilink--resolved");
++      expect(span).toBeTruthy();
++      fireEvent.mouseOver(span as HTMLElement);
++      act(() => {
++        vi.advanceTimersByTime(350);
++      });
++      expect(screen.queryByTestId("hover-preview")).toBeNull();
++    } finally {
++      hideNoteHoverPreview();
++      view.destroy();
++      parent.remove();
++    }
++  });
++});

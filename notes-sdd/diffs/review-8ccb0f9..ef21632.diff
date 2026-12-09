@@ -1,0 +1,1443 @@
+diff --git a/src/components/NotePreview.tsx b/src/components/NotePreview.tsx
+index a6a4440..594752c 100644
+--- a/src/components/NotePreview.tsx
++++ b/src/components/NotePreview.tsx
+@@ -11,7 +11,7 @@ import Markdown, { type Components } from "react-markdown";
+ import remarkGfm from "remark-gfm";
+ import { isSafeNotePath } from "../navigation";
+ import {
+-  hideNoteHoverPreview,
++  scheduleHideNoteHoverPreview,
+   showNoteHoverPreview,
+ } from "./notes/HoverPreview";
+ import "./note-preview.css";
+@@ -996,7 +996,7 @@ export function NotePreview({
+     });
+   }
+ 
+-  /** Leaving a hovered link (or the card itself) dismisses the popover. */
++  /** Leaving a hovered link (or the card itself) dismisses via the grace. */
+   function dismissLinkHover(event: ReactMouseEvent<HTMLDivElement>) {
+     const element = (event.target as HTMLElement | null)?.closest?.(
+       "[data-wikilink-path]",
+@@ -1009,7 +1009,7 @@ export function NotePreview({
+     ) {
+       return;
+     }
+-    hideNoteHoverPreview();
++    scheduleHideNoteHoverPreview();
+   }
+ 
+   return (
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index e11834e..c33f926 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -32,6 +32,8 @@ import { FileHistory } from "./FileHistory";
+ import BacklinksPane from "./notes/BacklinksPane";
+ import NoteEditor from "./notes/NoteEditor";
+ import PageIdentity from "./notes/PageIdentity";
++import PropertiesInspector from "./notes/PropertiesInspector";
++import { collectFrontmatterKeys } from "./notes/properties";
+ import { deriveCreatePath } from "./notes/wikilinkComplete";
+ import {
+   NotePreview,
+@@ -2373,6 +2375,15 @@ export function XWorkspace({
+   const activeFile: WorkspaceFile | null = note
+     ? null
+     : (generalFile?.file ?? null);
++  // Vault key suggestions for the properties panel come from a cheap
++  // client-side scan of the note contents already in hand (the trash listing
++  // carries full contents); the panel merges in the open note's own keys. A
++  // true vault-wide scan would need a bulk listing with contents, which the
++  // API does not expose.
++  const vaultPropertyKeys = useMemo(
++    () => collectFrontmatterKeys(trash.map((item) => item.content)),
++    [trash],
++  );
+   const fileTextEditable =
+     !!textFile &&
+     textFile.text !== null &&
+@@ -2857,6 +2868,18 @@ export function XWorkspace({
+                     : "✓ On disk"}
+               </span>
+             </div>
++            {!historyOpen && (
++              <PropertiesInspector
++                key={note.path}
++                noteKey={note.path}
++                value={draft}
++                onChange={(next) => {
++                  setDraft(next);
++                  setMessage("");
++                }}
++                vaultKeys={vaultPropertyKeys}
++              />
++            )}
+             <div className="editor-toolbar">
+               <div className="segmented" role="group" aria-label="Note mode">
+                 <button
+diff --git a/src/components/notes/HoverPreview.tsx b/src/components/notes/HoverPreview.tsx
+index 2bb55b4..c20b403 100644
+--- a/src/components/notes/HoverPreview.tsx
++++ b/src/components/notes/HoverPreview.tsx
+@@ -69,16 +69,29 @@ export const HOVER_PREVIEW_MAX_WIDTH = 420;
+ export const HOVER_PREVIEW_MAX_HEIGHT = 320;
+ /** Hover must hold this long before the card appears. */
+ export const HOVER_PREVIEW_DELAY_MS = 350;
++/**
++ * Dismissal after leaving goes through a short cancellable grace: a pointer
++ * crossing a gap between link and card is over the page for a moment, and
++ * reaching the card or region inside the window keeps the hover alive.
++ */
++export const HOVER_LEAVE_GRACE_MS = 120;
+ const EDGE_MARGIN = 8;
+ /** Hoverable region padding bridging link and card (never a dead zone). */
+ export const HOVER_PREVIEW_BRIDGE = 8;
+ 
+ type Placement = {
+-  /** Region (bridge + card) fixed top-left. */
++  /** Region (bridge + card) fixed top-left — the box spans to the anchor. */
+   left: number;
+   top: number;
+   /** Which side of the anchor the bridge sits on. */
+   side: "below" | "above";
++  /**
++   * Hoverable horizontal bridge inside the region box: with a short card
++   * clamped left of a right-edge anchor, the region extends across the gap so
++   * every downward crossing point between card and anchor is on it.
++   */
++  paddingLeft: number;
++  paddingRight: number;
+   /** Viewport-limited card caps: the card may never exceed these. */
+   maxWidth: number;
+   maxHeight: number;
+@@ -88,11 +101,15 @@ type Placement = {
+  * Place the region so its bridge edge touches the anchor (card below the
+  * link, flipping above when the space below is taken) and clamp the CARD box
+  * — width cap, height cap and position — so its worst case (a card filling
+- * both caps) stays inside the viewport on both axes. The height used for
+- * placement is the measured card height, or the height cap before the first
+- * layout (the conservative worst case).
++ * both caps) stays inside the viewport on both axes. The region box spans
++ * horizontally from the card to the anchor (measured card width), closing any
++ * gap that clamping leaves. The size used for placement is the measured card
++ * size, or the caps before the first layout (the conservative worst case).
+  */
+-function placeCard(rect: HoverAnchorRect, cardHeight: number): Placement {
++function placeCard(
++  rect: HoverAnchorRect,
++  size: { width: number; height: number },
++): Placement {
+   const viewportWidth = window.innerWidth;
+   const viewportHeight = window.innerHeight;
+   const maxWidth = Math.min(
+@@ -103,12 +120,13 @@ function placeCard(rect: HoverAnchorRect, cardHeight: number): Placement {
+     HOVER_PREVIEW_MAX_HEIGHT,
+     Math.max(0, viewportHeight - 2 * EDGE_MARGIN),
+   );
+-  const left = Math.min(
++  const cardLeft = Math.min(
+     Math.max(rect.left, EDGE_MARGIN),
+     Math.max(EDGE_MARGIN, viewportWidth - maxWidth - EDGE_MARGIN),
+   );
++  const cardWidth = Math.max(0, size.width);
+   const boxHeight = Math.min(
+-    cardHeight > 0 ? cardHeight : maxHeight,
++    size.height > 0 ? size.height : maxHeight,
+     maxHeight,
+   );
+   let side: "below" | "above" = "below";
+@@ -124,11 +142,14 @@ function placeCard(rect: HoverAnchorRect, cardHeight: number): Placement {
+     Math.max(cardTop, EDGE_MARGIN),
+     Math.max(EDGE_MARGIN, viewportHeight - boxHeight - EDGE_MARGIN),
+   );
++  const spanLeft = Math.min(rect.left, cardLeft);
++  const spanRight = Math.max(rect.right, cardLeft + cardWidth);
+   return {
+-    left,
+-    top:
+-      side === "below" ? cardTop - HOVER_PREVIEW_BRIDGE : cardTop,
++    left: spanLeft,
++    top: side === "below" ? cardTop - HOVER_PREVIEW_BRIDGE : cardTop,
+     side,
++    paddingLeft: cardLeft - spanLeft,
++    paddingRight: spanRight - (cardLeft + cardWidth),
+     maxWidth,
+     maxHeight,
+   };
+@@ -136,7 +157,7 @@ function placeCard(rect: HoverAnchorRect, cardHeight: number): Placement {
+ 
+ export function HoverPreview({ path, anchorRect, onOpen }: HoverPreviewProps) {
+   const cardRef = useRef<HTMLDivElement | null>(null);
+-  const [cardHeight, setCardHeight] = useState(0);
++  const [cardSize, setCardSize] = useState({ width: 0, height: 0 });
+   const [state, setState] = useState<{
+     content: string | null;
+     error: string | null;
+@@ -164,13 +185,20 @@ export function HoverPreview({ path, anchorRect, onOpen }: HoverPreviewProps) {
+     };
+   }, [path]);
+ 
+-  // Re-place once the card has real height (flip above when below is taken).
++  // Re-place once the card has real size (flip above when below is taken,
++  // extend the horizontal bridge across the real gap to the anchor).
+   useLayoutEffect(() => {
+-    const height = cardRef.current?.offsetHeight ?? 0;
+-    setCardHeight((previous) => (previous === height ? previous : height));
++    const rect = cardRef.current?.getBoundingClientRect();
++    const width = rect?.width ?? 0;
++    const height = rect?.height ?? 0;
++    setCardSize((previous) =>
++      previous.width === width && previous.height === height
++        ? previous
++        : { width, height },
++    );
+   });
+ 
+-  const place = placeCard(anchorRect, cardHeight);
++  const place = placeCard(anchorRect, cardSize);
+ 
+   return (
+     <div
+@@ -178,14 +206,21 @@ export function HoverPreview({ path, anchorRect, onOpen }: HoverPreviewProps) {
+       data-testid="hover-preview"
+       role="dialog"
+       aria-label={`Note preview: ${path}`}
+-      style={{ position: "fixed", left: place.left, top: place.top }}
++      style={{
++        position: "fixed",
++        left: place.left,
++        top: place.top,
++        paddingLeft: place.paddingLeft,
++        paddingRight: place.paddingRight,
++      }}
++      onMouseOver={() => cancelScheduledHideNoteHoverPreview()}
+       onMouseLeave={(event) => {
+         // Returning to the same link is still this hover (the pointer may
+         // cross the bridge edge on its way back).
+         const next = event.relatedTarget as Element | null;
+         const nextLink = next?.closest?.("[data-wikilink-path]");
+         if (nextLink?.getAttribute("data-wikilink-path") === path) return;
+-        hideNoteHoverPreview();
++        scheduleHideNoteHoverPreview();
+       }}
+     >
+       <div
+@@ -256,6 +291,7 @@ type HoverRequest = {
+ let host: HTMLElement | null = null;
+ let root: Root | null = null;
+ let timer: ReturnType<typeof setTimeout> | null = null;
++let hideTimer: ReturnType<typeof setTimeout> | null = null;
+ let pending: HoverRequest | null = null;
+ let shown: HoverRequest | null = null;
+ let observer: MutationObserver | null = null;
+@@ -352,6 +388,10 @@ export function hideNoteHoverPreviewFrom(source: Element): void {
+  */
+ export function showNoteHoverPreview(request: HoverRequest): void {
+   if (typeof document === "undefined") return;
++  // Re-entering a link (any link) is the opposite of leaving: any pending
++  // leave dismissal is off — including for the very link being re-entered,
++  // whose timer the dedupe below keeps running.
++  cancelScheduledHideNoteHoverPreview();
+   const same = (other: HoverRequest | null): boolean =>
+     other !== null && other.path === request.path && other.source === request.source;
+   if (same(shown) || same(pending)) return;
+@@ -375,6 +415,7 @@ export function showNoteHoverPreview(request: HoverRequest): void {
+ 
+ /** Cancel the pending hover and unmount the card (leave / Escape / open). */
+ export function hideNoteHoverPreview(): void {
++  cancelScheduledHideNoteHoverPreview();
+   if (timer !== null) {
+     clearTimeout(timer);
+     timer = null;
+@@ -386,4 +427,26 @@ export function hideNoteHoverPreview(): void {
+   }
+ }
+ 
++/**
++ * Dismiss through the cancellable leave grace (`HOVER_LEAVE_GRACE_MS`) —
++ * used whenever the pointer leaves a hoverable surface. Any gap crossing
++ * (clamped placement, curved pointer paths) keeps the card alive as long as
++ * the pointer reaches the card, its region or the link again in time.
++ */
++export function scheduleHideNoteHoverPreview(): void {
++  cancelScheduledHideNoteHoverPreview();
++  hideTimer = setTimeout(() => {
++    hideTimer = null;
++    hideNoteHoverPreview();
++  }, HOVER_LEAVE_GRACE_MS);
++}
++
++/** The pointer re-entered a hoverable surface: the leave is off. */
++export function cancelScheduledHideNoteHoverPreview(): void {
++  if (hideTimer !== null) {
++    clearTimeout(hideTimer);
++    hideTimer = null;
++  }
++}
++
+ export default HoverPreview;
+diff --git a/src/components/notes/PropertiesInspector.tsx b/src/components/notes/PropertiesInspector.tsx
+new file mode 100644
+index 0000000..df16aa3
+--- /dev/null
++++ b/src/components/notes/PropertiesInspector.tsx
+@@ -0,0 +1,272 @@
++import { useLayoutEffect, useMemo, useState } from "react";
++import type { FrontmatterProp } from "./properties";
++import { parseProps, serializeProps } from "./properties";
++
++/**
++ * Notion-style properties panel over the note's raw frontmatter: one typed
++ * chip row per top-level property (checkbox toggle, date input, one-per-line
++ * list editor, number/text inputs), plus "+ Add property" with a key search
++ * over keys already used in the vault. Every write goes through the same
++ * value/onChange contract as the editor, so drafts and the dirty guard stay
++ * coherent and only the lines a property owns ever change.
++ */
++
++const CSS = `
++.props-panel { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 10px; }
++.props-toggle {
++  display: flex; align-items: center; gap: 6px;
++  background: transparent; border: 1px solid transparent; border-radius: 6px;
++  color: var(--muted); font-size: 12px; padding: 3px 8px; cursor: pointer;
++}
++.props-toggle:hover, .props-toggle[aria-expanded="true"] {
++  background: var(--hover); border-color: var(--border); color: var(--text);
++}
++.props-rows { display: flex; flex-direction: column; gap: 4px; }
++.props-row {
++  display: flex; align-items: center; gap: 8px;
++  border: 1px solid var(--border); border-radius: 6px;
++  background: var(--surface); padding: 4px 8px;
++}
++.props-field { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
++.props-key {
++  color: var(--muted); font-size: 12px; min-width: 90px;
++  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
++}
++.props-value {
++  flex: 1; min-width: 0; background: transparent; border: 1px solid transparent;
++  border-radius: 6px; color: var(--text); font-size: 12px; padding: 3px 6px;
++}
++.props-value:hover { border-color: var(--border); }
++.props-value:focus { outline: 1px solid var(--accent); }
++textarea.props-value { resize: vertical; line-height: 1.5; }
++.props-hint { color: var(--muted); font-size: 11px; }
++.props-empty { color: var(--muted); font-size: 12px; }
++.props-add { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
++.props-add-trigger {
++  background: transparent; border: 1px dashed var(--border); color: var(--muted);
++  border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer;
++}
++.props-add-trigger:hover { background: var(--hover); color: var(--text); }
++.props-add-form {
++  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
++  background: var(--raised); border: 1px solid var(--border); border-radius: 10px;
++  padding: 8px;
++}
++.props-add-form label { color: var(--muted); font-size: 12px; display: flex; gap: 6px; align-items: center; }
++.props-add-form input {
++  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
++  color: var(--text); font-size: 12px; padding: 3px 6px;
++}
++.props-add-form input:focus { outline: 1px solid var(--accent); }
++.props-suggestions { display: flex; flex-wrap: wrap; gap: 4px; width: 100%; }
++.props-suggestions button {
++  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
++  color: var(--text); font-size: 11px; padding: 2px 8px; cursor: pointer;
++}
++.props-suggestions button:hover { background: var(--hover); }
++`;
++
++export default function PropertiesInspector({
++  value,
++  onChange,
++  noteKey,
++  vaultKeys,
++  disabled = false,
++}: {
++  /** Full note content (draft included); properties are read from its frontmatter. */
++  value: string;
++  /** Same value/onChange contract as the note editor. */
++  onChange: (next: string) => void;
++  /** Stable note identity; transient edit state resets when it changes. */
++  noteKey?: string;
++  /** Property keys already used elsewhere in the vault (client-side scan). */
++  vaultKeys?: readonly string[];
++  disabled?: boolean;
++}) {
++  const { props } = parseProps(value);
++  const [open, setOpen] = useState(true);
++  const [addOpen, setAddOpen] = useState(false);
++  const [addKey, setAddKey] = useState("");
++  const [addValue, setAddValue] = useState("");
++  // A note switch must never carry a pending "add property" form into the new
++  // note, where submission would write it through the new value/onChange.
++  // Layout timing closes the window before paint.
++  useLayoutEffect(() => {
++    setOpen(true);
++    setAddOpen(false);
++    setAddKey("");
++    setAddValue("");
++  }, [noteKey]);
++
++  const present = useMemo(() => new Set(props.map((p) => p.key)), [props]);
++  const suggestions = useMemo(() => {
++    const query = addKey.trim().toLowerCase();
++    return [...new Set(vaultKeys ?? [])]
++      .filter((key) => !present.has(key))
++      .filter((key) => (query === "" ? true : key.toLowerCase().includes(query)))
++      .sort()
++      .slice(0, 8);
++  }, [vaultKeys, present, addKey]);
++
++  function edit(key: string, next: string): void {
++    onChange(serializeProps(value, new Map([[key, next]])));
++  }
++
++  function addProperty(): void {
++    const key = addKey.trim();
++    if (!key) return;
++    onChange(serializeProps(value, new Map([[key, addValue]])));
++    setAddOpen(false);
++    setAddKey("");
++    setAddValue("");
++  }
++
++  function control(prop: FrontmatterProp) {
++    switch (prop.kind) {
++      case "checkbox":
++        return (
++          <input
++            type="checkbox"
++            checked={/^true$/i.test(prop.value)}
++            disabled={disabled}
++            onChange={(event) =>
++              edit(prop.key, event.target.checked ? "true" : "false")
++            }
++          />
++        );
++      case "date":
++        return (
++          <input
++            className="props-value"
++            type="date"
++            value={prop.value}
++            disabled={disabled}
++            onChange={(event) => edit(prop.key, event.target.value)}
++          />
++        );
++      case "number":
++        return (
++          <input
++            className="props-value"
++            type="number"
++            value={prop.value}
++            disabled={disabled}
++            onChange={(event) => edit(prop.key, event.target.value)}
++          />
++        );
++      case "list":
++        return (
++          <textarea
++            className="props-value"
++            rows={Math.max(2, prop.value.split("\n").length)}
++            value={prop.value}
++            disabled={disabled}
++            onChange={(event) => edit(prop.key, event.target.value)}
++          />
++        );
++      default:
++        return (
++          <input
++            className="props-value"
++            type="text"
++            value={prop.value}
++            disabled={disabled}
++            onChange={(event) => edit(prop.key, event.target.value)}
++          />
++        );
++    }
++  }
++
++  return (
++    <section className="props-panel" aria-label="Note properties">
++      <style>{CSS}</style>
++      <button
++        type="button"
++        className="props-toggle"
++        aria-expanded={open}
++        onClick={() => setOpen((current) => !current)}
++      >
++        <span aria-hidden="true">{open ? "▾" : "▸"}</span>
++        <span>Properties</span>
++      </button>
++      {open && (
++        <div className="props-rows">
++          {props.length === 0 && (
++            <p className="props-empty">No properties yet.</p>
++          )}
++          {props.map((prop, index) => (
++            <div
++              className="props-row"
++              key={prop.key + "\u0000" + index}
++            >
++              <label className="props-field">
++                <span className="props-key">{prop.key}</span>
++                {control(prop)}
++              </label>
++              {prop.kind === "list" && (
++                <small className="props-hint">one per line</small>
++              )}
++            </div>
++          ))}
++          <div className="props-add">
++            <button
++              type="button"
++              className="props-add-trigger"
++              onClick={() => setAddOpen((current) => !current)}
++            >
++              + Add property
++            </button>
++            {addOpen && (
++              <form
++                className="props-add-form"
++                onSubmit={(event) => {
++                  event.preventDefault();
++                  addProperty();
++                }}
++              >
++                <label>
++                  Property key
++                  <input
++                    type="text"
++                    value={addKey}
++                    disabled={disabled}
++                    onChange={(event) => setAddKey(event.target.value)}
++                  />
++                </label>
++                {suggestions.length > 0 && (
++                  <div
++                    className="props-suggestions"
++                    aria-label="Keys used in this vault"
++                  >
++                    {suggestions.map((key) => (
++                      <button
++                        type="button"
++                        key={key}
++                        onClick={() => setAddKey(key)}
++                      >
++                        {key}
++                      </button>
++                    ))}
++                  </div>
++                )}
++                <label>
++                  Property value
++                  <input
++                    type="text"
++                    value={addValue}
++                    disabled={disabled}
++                    onChange={(event) => setAddValue(event.target.value)}
++                  />
++                </label>
++                <button type="submit">Add</button>
++                <button type="button" onClick={() => setAddOpen(false)}>
++                  Cancel
++                </button>
++              </form>
++            )}
++          </div>
++        </div>
++      )}
++    </section>
++  );
++}
+diff --git a/src/components/notes/decorations.ts b/src/components/notes/decorations.ts
+index b668233..531e90a 100644
+--- a/src/components/notes/decorations.ts
++++ b/src/components/notes/decorations.ts
+@@ -20,9 +20,9 @@ import remarkParse from "remark-parse";
+ import type { WorkspaceLinkSettings } from "../../../shared/types";
+ import { resolveObsidianNotePath } from "../NotePreview";
+ import {
+-  hideNoteHoverPreview,
+   hideNoteHoverPreviewFrom,
+   noteHoverPreviewTarget,
++  scheduleHideNoteHoverPreview,
+   showNoteHoverPreview,
+ } from "./HoverPreview";
+ 
+@@ -492,7 +492,7 @@ const noteHoverPreview = EditorView.domEventHandlers({
+     ) {
+       return false;
+     }
+-    hideNoteHoverPreview();
++    scheduleHideNoteHoverPreview();
+     return false;
+   },
+ });
+diff --git a/src/components/notes/properties.ts b/src/components/notes/properties.ts
+new file mode 100644
+index 0000000..102e2fd
+--- /dev/null
++++ b/src/components/notes/properties.ts
+@@ -0,0 +1,375 @@
++/**
++ * Pure frontmatter property reader/writer for the properties inspector.
++ *
++ * A property is one top-level key of the leading YAML frontmatter block.
++ * Values are parsed with the `yaml` package (safe parsing) to infer the kind
++ * from the value shape (`refs:` deliberately stays `text`), but every write is
++ * line-based and byte-exact outside the lines a property owns: untouched keys,
++ * comments, blank lines, nested (indented) data, unknown custom keys, the
++ * document's newline convention (LF vs CRLF) and any BOM are all preserved
++ * exactly — the same bar `pageIdentity.ts` (Task 6) established.
++ */
++import { parse as parseYaml } from "yaml";
++
++export type FrontmatterProp = {
++  key: string;
++  /**
++   * Decoded value: scalar text as written (quotes removed), or — for lists —
++   * the items joined with `"\n"`.
++   */
++  value: string;
++  kind: "text" | "list" | "number" | "checkbox" | "date";
++};
++
++export type ParsedProps = {
++  props: FrontmatterProp[];
++  /**
++   * Span of the whole frontmatter block — `{ start, end }` with `start` at the
++   * opening `---` (after any BOM) and `end` just past the closing `---` line's
++   * newline — or `null` when the document has no well-formed block.
++   */
++  range: { start: number; end: number } | null;
++};
++
++const OPEN = "---";
++const NUMBER_RE = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/;
++const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
++/** Plain one-line key; anything else must be written as a quoted key. */
++const PLAIN_KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_. -]*$/;
++/** A top-level key line: `key:` plus an optional inline value. */
++const KEY_LINE_RE = /^([^\s#][^:#\n]*?)[ \t]*:(?:[ \t]+(.*))?$/;
++
++/** BOM is kept first but never counted as frontmatter content. */
++function bomLength(content: string): number {
++  return content.startsWith("\uFEFF") ? 1 : 0;
++}
++
++/** Index of the current line's terminator (or end of content). */
++function lineEnd(content: string, pos: number): number {
++  const nl = content.indexOf("\n", pos);
++  if (nl === -1) return content.length;
++  return content[nl - 1] === "\r" ? nl - 1 : nl;
++}
++
++/** Index just past the newline at `at` (which may already be content end). */
++function skipNewline(content: string, at: number): number {
++  if (content[at] === "\r" && content[at + 1] === "\n") return at + 2;
++  if (content[at] === "\n" || content[at] === "\r") return at + 1;
++  return at;
++}
++
++/**
++ * End of the leading frontmatter block: just past the closing `---` line's
++ * newline. Null when the document has no well-formed frontmatter block.
++ */
++function frontmatterEnd(content: string): number | null {
++  const start = bomLength(content);
++  if (!content.startsWith(OPEN, start)) return null;
++  const afterOpen = start + OPEN.length;
++  const tail = content[afterOpen];
++  if (tail !== undefined && tail !== "\n" && tail !== "\r") return null;
++  let pos = skipNewline(content, afterOpen);
++  while (pos < content.length) {
++    const end = lineEnd(content, pos);
++    const next = skipNewline(content, end);
++    if (content.slice(pos, end) === OPEN) return next;
++    if (next === pos) return null;
++    pos = next;
++  }
++  return null;
++}
++
++/** Start index of the closing `---` line inside a known block. */
++function closingLineStart(content: string, end: number): number {
++  const start = bomLength(content);
++  let pos = skipNewline(content, lineEnd(content, start));
++  while (pos < end) {
++    const stop = lineEnd(content, pos);
++    if (content.slice(pos, stop) === OPEN) return pos;
++    const next = skipNewline(content, stop);
++    if (next === pos) return pos;
++    pos = next;
++  }
++  return pos;
++}
++
++/**
++ * Decode a supported quoted scalar symmetrically with `formatValue`:
++ * YAML double-quoted (JSON-compatible escapes) and single-quoted (`''`).
++ */
++function decodeScalar(raw: string): string {
++  const value = raw.trim();
++  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
++    try {
++      return JSON.parse(value) as string;
++    } catch {
++      return value.slice(1, -1);
++    }
++  }
++  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
++    return value.slice(1, -1).replace(/''/g, "'");
++  }
++  return value;
++}
++
++/**
++ * Quote a value whenever a plain YAML scalar would be ambiguous, invalid or
++ * truncated: indicators at the start (`[cover].png` would parse as a flow
++ * sequence), a colon followed by whitespace (`notes: draft` splits into a
++ * nested pair) or ending the value (`https://example.com/a:` looks like a
++ * key), whitespace before `#` (comment), edge whitespace, or bare scalars
++ * that YAML would type as something other than a string. JSON.stringify
++ * produces a YAML-compatible double-quoted scalar that `decodeScalar`
++ * round-trips.
++ */
++function formatValue(value: string): string {
++  const risky =
++    /^\s|\s$/.test(value) ||
++    /^[-?:,[\]{}#&*!|>'"%@`]/.test(value) ||
++    /:\s|:\s*$|\s#/.test(value) ||
++    /^(true|false|null|yes|no|on|off|~)$/i.test(value) ||
++    NUMBER_RE.test(value);
++  return risky ? JSON.stringify(value) : value;
++}
++
++function documentNewline(content: string): string {
++  return content.includes("\r\n") ? "\r\n" : "\n";
++}
++
++/** One line's worth of `key: value` output, one entry per physical line. */
++function formatKey(key: string): string {
++  if (/[\r\n]/.test(key) || key.trim() === "") {
++    throw new Error("Property keys must fit on one line");
++  }
++  if (PLAIN_KEY_RE.test(key)) return key;
++  return JSON.stringify(key);
++}
++
++/** Kind inferred from a scalar value's shape (never for `refs`). */
++function kindOfScalarValue(value: string): FrontmatterProp["kind"] {
++  if (/^(true|false)$/i.test(value)) return "checkbox";
++  if (NUMBER_RE.test(value)) return "number";
++  if (DATE_RE.test(value)) return "date";
++  return "text";
++}
++
++function isScalar(value: unknown): boolean {
++  return (
++    typeof value === "string" ||
++    typeof value === "number" ||
++    typeof value === "boolean" ||
++    value === null
++  );
++}
++
++function scalarText(value: unknown): string {
++  return value === null || value === undefined ? "" : String(value);
++}
++
++/** Read one property's decoded value and kind from its owned lines. */
++function readProperty(
++  key: string,
++  rawInline: string,
++  snippet: string,
++): { value: string; kind: FrontmatterProp["kind"] } {
++  let parsed: unknown;
++  let parsedOk = true;
++  try {
++    const doc = parseYaml(snippet) as Record<string, unknown> | null;
++    parsed =
++      doc && typeof doc === "object"
++        ? (doc as Record<string, unknown>)[key]
++        : undefined;
++  } catch {
++    parsedOk = false;
++  }
++  const decoded = decodeScalar(rawInline);
++  // `refs:` always stays a plain text property regardless of value shape.
++  const refs = key === "refs";
++
++  if (parsedOk && Array.isArray(parsed) && parsed.every(isScalar)) {
++    if (refs) return { value: decoded, kind: "text" };
++    return { value: parsed.map(scalarText).join("\n"), kind: "list" };
++  }
++  if (parsedOk && typeof parsed === "boolean") {
++    return {
++      value: decoded !== "" ? decoded : String(parsed),
++      kind: refs ? "text" : "checkbox",
++    };
++  }
++  if (parsedOk && typeof parsed === "number") {
++    return {
++      value: decoded !== "" ? decoded : String(parsed),
++      kind: refs ? "text" : "number",
++    };
++  }
++  if (parsedOk && typeof parsed === "string") {
++    const value = decoded !== "" ? decoded : parsed;
++    return { value, kind: refs ? "text" : kindOfScalarValue(value) };
++  }
++  // Null, nested collections, complex list items or a parse failure: plain
++  // text over the raw inline scalar; nested data stays inside the span and is
++  // preserved byte-exact whenever the property is untouched.
++  return { value: decoded, kind: "text" };
++}
++
++/** A property's owned lines: the key line plus contiguous indented lines. */
++type PropSpan = FrontmatterProp & {
++  /** Start index of the key line. */
++  from: number;
++  /** End index of the last owned line, before its newline. */
++  to: number;
++};
++
++/**
++ * Walk the block's lines and bind each top-level key to the lines it owns.
++ * Comment lines, blank lines and unparseable lines belong to no property and
++ * are never touched by writes. Continuation lines must be indented, so a
++ * comment or blank line always ends a property's span and survives edits.
++ */
++function propertySpans(
++  content: string,
++  start: number,
++  end: number,
++): PropSpan[] {
++  const spans: PropSpan[] = [];
++  const closing = closingLineStart(content, end);
++  // Skip the opening `---` line.
++  let pos = skipNewline(content, lineEnd(content, start));
++  while (pos < closing) {
++    const stop = lineEnd(content, pos);
++    const match = KEY_LINE_RE.exec(content.slice(pos, stop));
++    if (!match) {
++      const next = skipNewline(content, stop);
++      if (next === pos) break;
++      pos = next;
++      continue;
++    }
++    const key = decodeScalar(match[1]);
++    const rawInline = match[2] ?? "";
++    let lastEnd = stop;
++    let next = skipNewline(content, stop);
++    while (next < closing && (content[next] === " " || content[next] === "\t")) {
++      lastEnd = lineEnd(content, next);
++      const after = skipNewline(content, lastEnd);
++      if (after === next) break;
++      next = after;
++    }
++    const { value, kind } = readProperty(
++      key,
++      rawInline,
++      content.slice(pos, lastEnd),
++    );
++    spans.push({ key, value, kind, from: pos, to: lastEnd });
++    pos = next;
++  }
++  return spans;
++}
++
++/** Parse the leading frontmatter into typed properties. */
++export function parseProps(content: string): ParsedProps {
++  const start = bomLength(content);
++  const end = frontmatterEnd(content);
++  if (end === null) return { props: [], range: null };
++  return {
++    props: propertySpans(content, start, end).map(({ key, value, kind }) => ({
++      key,
++      value,
++      kind,
++    })),
++    range: { start, end },
++  };
++}
++
++/** Serialize one edited value into the physical lines that replace its span. */
++function writeLines(
++  key: string,
++  value: string,
++  kind: FrontmatterProp["kind"],
++): string[] {
++  const keyText = formatKey(key);
++  // Lists stay YAML lists: one item per line, written as a block sequence.
++  if (kind === "list" || value.includes("\n")) {
++    const items = value === "" ? [] : value.split("\n");
++    if (items.length === 0) return [keyText + ": []"];
++    return [keyText + ":", ...items.map((item) => "  - " + formatValue(item))];
++  }
++  // Checkboxes and numbers write bare typed scalars, never quoted strings.
++  if (kind === "checkbox" && /^(true|false)$/i.test(value)) {
++    return [keyText + ": " + value];
++  }
++  if (kind === "number" && NUMBER_RE.test(value)) {
++    return [keyText + ": " + value];
++  }
++  return [keyText + ": " + formatValue(value)];
++}
++
++/** Kind adopted by a brand-new key, inferred from its value's shape. */
++function inferEditKind(key: string, value: string): FrontmatterProp["kind"] {
++  if (key === "refs") return "text";
++  if (value.includes("\n")) return "list";
++  return kindOfScalarValue(value);
++}
++
++function applyEdit(content: string, key: string, value: string): string {
++  const start = bomLength(content);
++  const end = frontmatterEnd(content);
++  const existing =
++    end === null
++      ? undefined
++      : propertySpans(content, start, end).find((span) => span.key === key);
++  // A no-op edit never rewrites bytes: symmetric quoting must not churn a
++  // line whose decoded value is unchanged.
++  if (existing && existing.value === value) return content;
++  const kind = existing ? existing.kind : inferEditKind(key, value);
++  const lines = writeLines(key, value, kind);
++  const nl = documentNewline(content);
++  if (existing) {
++    return (
++      content.slice(0, existing.from) + lines.join(nl) + content.slice(existing.to)
++    );
++  }
++  const insertion = lines.join(nl) + nl;
++  if (end === null) {
++    // A document without frontmatter gets a fresh block at its head (after
++    // any BOM) — the only position where frontmatter exists and re-reads.
++    const block = OPEN + nl + insertion + OPEN + nl;
++    return content.slice(0, start) + block + content.slice(start);
++  }
++  // Insert as the last frontmatter line, before the closing `---`.
++  const closing = closingLineStart(content, end);
++  return content.slice(0, closing) + insertion + content.slice(closing);
++}
++
++/**
++ * Apply property edits to the raw document. Only the lines a property owns
++ * (or the insertion point of a new key) change; every other byte — including
++ * unknown keys, comments, blank lines and nested data — is identical.
++ *
++ * Edit values are decoded strings: list items joined with `"\n"`, checkboxes
++ * as `"true"`/`"false"`. A property's existing kind controls how the value is
++ * written back; a brand-new key adopts the kind of its value's shape.
++ */
++export function serializeProps(
++  original: string,
++  edits: Map<string, string>,
++): string {
++  let out = original;
++  for (const [key, value] of edits) {
++    out = applyEdit(out, key, value);
++  }
++  return out;
++}
++
++/**
++ * Cheap client-side scan: every top-level frontmatter key used across the
++ * given note contents, deduplicated and sorted. Suggestions for new property
++ * keys are built from this, so naming stays consistent across the vault.
++ */
++export function collectFrontmatterKeys(contents: Iterable<string>): string[] {
++  const keys = new Set<string>();
++  for (const content of contents) {
++    for (const prop of parseProps(content).props) keys.add(prop.key);
++  }
++  return [...keys].sort();
++}
+diff --git a/tests/note-hover-preview.test.tsx b/tests/note-hover-preview.test.tsx
+index dc92e66..e0659b1 100644
+--- a/tests/note-hover-preview.test.tsx
++++ b/tests/note-hover-preview.test.tsx
+@@ -9,12 +9,13 @@
+  * clamped so the bounding box never leaves the window) renders the target
+  * note's content through the existing `NotePreview`, with the note bytes
+  * coming from the existing read API (`api.note`). The hover region is
+- * contiguous with the anchor (no dead zone — the pointer path to Open is
+- * hoverable), moving within one link never restarts the timer, mouse-leave
+- * and Escape unmount the card, a link to the note currently open never
+- * previews, unresolved links are inert, one shared popover instance replaces
+- * the card instead of stacking, and editor hovers die with their link (doc
+- * replaced → dismissed) while harmless decoration rebuilds keep the card.
++ * contiguous with the anchor on BOTH axes (no dead zone — the pointer path to
++ * Open is hoverable), moving within one link never restarts the timer,
++ * mouse-leave (through a cancellable leave grace) and Escape unmount the card,
++ * a link to the note currently open never previews, unresolved links are
++ * inert, one shared popover instance replaces the card instead of stacking,
++ * and editor hovers die with their link (doc replaced → dismissed) while
++ * harmless decoration rebuilds keep the card.
+  */
+ import React, { act } from "react";
+ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+@@ -23,6 +24,7 @@ import { EditorView } from "@codemirror/view";
+ import type { WorkspaceLinkSettings } from "../shared/types";
+ import NotePreview from "../src/components/NotePreview";
+ import HoverPreview, {
++  HOVER_LEAVE_GRACE_MS,
+   HOVER_PREVIEW_DELAY_MS,
+   hideNoteHoverPreview,
+ } from "../src/components/notes/HoverPreview";
+@@ -136,7 +138,7 @@ function worstCaseBox(): {
+ } {
+   const root = region();
+   const card = hoverCard();
+-  const left = px(root.style.left);
++  const left = px(root.style.left) + px(root.style.paddingLeft || "0px");
+   const below = root.className.includes("hover-preview--below");
+   const top = px(root.style.top) + (below ? BRIDGE : 0);
+   const width = px(card.style.maxWidth);
+@@ -169,7 +171,7 @@ describe("HoverPreview — the shared hover card", () => {
+     expect(HOVER_PREVIEW_DELAY_MS).toBe(350);
+   });
+ 
+-  test("mouse-leave unmounts the card", () => {
++  test("mouse-leave unmounts the card after the cancellable leave grace", () => {
+     renderPreview();
+     fireEvent.mouseOver(link("Target.md"));
+     act(() => {
+@@ -179,6 +181,15 @@ describe("HoverPreview — the shared hover card", () => {
+     act(() => {
+       fireEvent.mouseOut(link("Target.md"), { relatedTarget: document.body });
+     });
++    // Leave dismisses through the leave grace: a pointer crossing a gap may
++    // still reach the card inside the window.
++    act(() => {
++      vi.advanceTimersByTime(HOVER_LEAVE_GRACE_MS - 1);
++    });
++    expect(screen.getByTestId("hover-preview")).toBeTruthy();
++    act(() => {
++      vi.advanceTimersByTime(1);
++    });
+     expect(screen.queryByTestId("hover-preview")).toBeNull();
+   });
+ 
+@@ -381,6 +392,99 @@ describe("HoverPreview — viewport bounding box", () => {
+     expect(px(root.style.top) + px(card.style.maxHeight) + BRIDGE).toBe(700);
+   });
+ 
++  test("right-edge placement: the region bridges the real horizontal gap to the anchor", () => {
++    // A short card near the right edge is clamped left of its anchor. jsdom
++    // has no layout, so the measured card size is stubbed to a realistic short
++    // card (120×40) and the rest of the geometry is derived from the
++    // placement's own computed values — this is the horizontal-axis case.
++    const zero = {
++      x: 0,
++      y: 0,
++      top: 0,
++      left: 0,
++      right: 0,
++      bottom: 0,
++      width: 0,
++      height: 0,
++      toJSON: () => ({}),
++    } as DOMRect;
++    const rectSpy = vi
++      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
++      .mockImplementation(function (this: HTMLElement) {
++        if (this.classList.contains("hover-preview__card")) {
++          return {
++            ...zero,
++            right: 120,
++            bottom: 40,
++            width: 120,
++            height: 40,
++          } as DOMRect;
++        }
++        return zero;
++      });
++    try {
++      const anchor = {
++        top: 100,
++        left: 880,
++        bottom: 120,
++        right: 940,
++        width: 60,
++        height: 20,
++      };
++      render(
++        <HoverPreview path="Target.md" anchorRect={anchor} onOpen={() => {}} />,
++      );
++      const root = region();
++      const regionLeft = px(root.style.left);
++      const padLeft = px(root.style.paddingLeft || "0px");
++      const padRight = px(root.style.paddingRight || "0px");
++      const cardLeft = regionLeft + padLeft;
++      const cardRight = cardLeft + 120;
++      // The defect geometry: the short card sits entirely left of its anchor,
++      // leaving a horizontal gap the vertical-only bridge never covered.
++      expect(cardRight).toBeLessThan(anchor.left);
++      // Horizontal contact: the region spans from the card all the way to the
++      // anchor's right edge, so every downward crossing point is on it.
++      expect(cardLeft).toBeLessThanOrEqual(anchor.left);
++      expect(cardLeft + 120 + padRight).toBeGreaterThanOrEqual(anchor.right);
++      // Vertical contact unchanged: the region's bridge edge touches the
++      // anchor's bottom edge.
++      expect(px(root.style.top)).toBe(anchor.bottom);
++    } finally {
++      rectSpy.mockRestore();
++    }
++  });
++
++  test("a gap crossing survives the leave grace when the pointer reaches the region", () => {
++    const onOpen = vi.fn();
++    render(
++      <NotePreview
++        content={"See [[Target]]."}
++        currentPath="Index.md"
++        onOpenNote={onOpen}
++        resolveNotePath={() => "Target.md"}
++      />,
++    );
++    fireEvent.mouseOver(link("Target.md"));
++    act(() => {
++      vi.advanceTimersByTime(350);
++    });
++    act(() => {
++      fireEvent.mouseOut(link("Target.md"), { relatedTarget: document.body });
++    });
++    // Crossing the real gap takes the pointer over the page first; reaching
++    // the region inside the grace cancels the dismissal.
++    act(() => {
++      fireEvent.mouseOver(region(), { relatedTarget: document.body });
++    });
++    act(() => {
++      vi.advanceTimersByTime(500);
++    });
++    expect(screen.getByTestId("hover-preview")).toBeTruthy();
++    fireEvent.click(screen.getByRole("button", { name: "Open" }));
++    expect(onOpen).toHaveBeenCalledWith("Target.md");
++  });
++
+   test("pointer moving from the link into the card region keeps it open and Open clickable", () => {
+     const onOpen = vi.fn();
+     render(
+diff --git a/tests/note-properties.test.tsx b/tests/note-properties.test.tsx
+new file mode 100644
+index 0000000..f494ec7
+--- /dev/null
++++ b/tests/note-properties.test.tsx
+@@ -0,0 +1,308 @@
++// @vitest-environment jsdom
++import React, { useState } from "react";
++import { afterEach, describe, expect, test, vi } from "vitest";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { parse as parseYaml } from "yaml";
++import {
++  collectFrontmatterKeys,
++  parseProps,
++  serializeProps,
++} from "../src/components/notes/properties";
++import PropertiesInspector from "../src/components/notes/PropertiesInspector";
++
++afterEach(cleanup);
++
++const CRLF = "\r\n";
++
++/**
++ * The heart fixture: CRLF endings, a comment line, a blank line, a YAML list,
++ * a text property, a checkbox, a date, an unknown custom key and a body.
++ */
++function heartDoc(): string {
++  return (
++    [
++      "---",
++      "# keep this comment",
++      "",
++      "tags:",
++      "  - alpha",
++      "  - beta",
++      "status: in-progress",
++      "done: true",
++      "due: 2026-12-24",
++      "custom-key: custom-value",
++      "",
++      "---",
++      "Body line one",
++      "",
++    ].join(CRLF) + CRLF
++  );
++}
++
++describe("parseProps", () => {
++  test("reads every top-level property with its inferred kind (CRLF fixture)", () => {
++    const { props } = parseProps(heartDoc());
++    expect(props).toEqual([
++      { key: "tags", value: "alpha\nbeta", kind: "list" },
++      { key: "status", value: "in-progress", kind: "text" },
++      { key: "done", value: "true", kind: "checkbox" },
++      { key: "due", value: "2026-12-24", kind: "date" },
++      { key: "custom-key", value: "custom-value", kind: "text" },
++    ]);
++  });
++
++  test("range spans the whole leading block; null without frontmatter", () => {
++    const doc = heartDoc();
++    const { range } = parseProps(doc);
++    expect(range).toEqual({ start: 0, end: doc.indexOf("Body line one") });
++    expect(parseProps("Body only\n")).toEqual({ props: [], range: null });
++  });
++
++  test("numbers are typed, refs stays text, nested keys are not properties", () => {
++    const doc =
++      "---\ncount: 42\nrating: 4.5\nrefs: [a, b]\nmetadata:\n  icon: private\n---\nB\n";
++    const { props } = parseProps(doc);
++    expect(props).toEqual([
++      { key: "count", value: "42", kind: "number" },
++      { key: "rating", value: "4.5", kind: "number" },
++      { key: "refs", value: "[a, b]", kind: "text" },
++      { key: "metadata", value: "", kind: "text" },
++    ]);
++  });
++});
++
++describe("serializeProps — round-trip fidelity (Review Focus 2)", () => {
++  test("editing two properties leaves every other byte identical", () => {
++    const doc = heartDoc();
++    const out = serializeProps(
++      doc,
++      new Map([
++        ["status", "done"],
++        ["done", "false"],
++      ]),
++    );
++    const expected = doc
++      .replace("status: in-progress", "status: done")
++      .replace("done: true", "done: false");
++    expect(out).toBe(expected);
++    // The comment line is preserved.
++    expect(out).toContain("# keep this comment");
++    // The list stays a YAML list, byte-identical.
++    expect(out).toContain("tags:" + CRLF + "  - alpha" + CRLF + "  - beta");
++    const block = out.slice(0, out.indexOf(CRLF + "---" + CRLF));
++    expect(parseYaml(block.replace(/---\r?\n/, "")).tags).toEqual([
++      "alpha",
++      "beta",
++    ]);
++  });
++
++  test("editing a list keeps it a YAML list and preserves CRLF", () => {
++    const doc = heartDoc();
++    const out = serializeProps(doc, new Map([["tags", "alpha\nbeta\ngamma"]]));
++    expect(out).toBe(
++      doc.replace(
++        "tags:" + CRLF + "  - alpha" + CRLF + "  - beta",
++        "tags:" + CRLF + "  - alpha" + CRLF + "  - beta" + CRLF + "  - gamma",
++      ),
++    );
++    const block = out.slice(0, out.indexOf(CRLF + "---" + CRLF));
++    expect(parseYaml(block.replace(/---\r?\n/, "")).tags).toEqual([
++      "alpha",
++      "beta",
++      "gamma",
++    ]);
++  });
++
++  test("emptying a list writes an empty YAML list", () => {
++    const doc = "---\ntags:\n  - a\n---\nB\n";
++    expect(serializeProps(doc, new Map([["tags", ""]]))).toBe(
++      "---\ntags: []\n---\nB\n",
++    );
++  });
++
++  test("text values that look like scalars stay quoted", () => {
++    const doc = "---\nstatus: ok\n---\nB\n";
++    expect(serializeProps(doc, new Map([["status", "true"]]))).toBe(
++      "---\nstatus: \"true\"\n---\nB\n",
++    );
++    expect(serializeProps(doc, new Map([["status", "42"]]))).toBe(
++      "---\nstatus: \"42\"\n---\nB\n",
++    );
++  });
++
++  test("checkbox and number edits stay bare typed scalars", () => {
++    expect(
++      serializeProps("---\ndone: true\n---\nB\n", new Map([["done", "false"]])),
++    ).toBe("---\ndone: false\n---\nB\n");
++    expect(
++      serializeProps("---\ncount: 3\n---\nB\n", new Map([["count", "7"]])),
++    ).toBe("---\ncount: 7\n---\nB\n");
++    expect(
++      serializeProps("---\ndue: 2026-12-24\n---\nB\n", new Map([
++        ["due", "2026-12-25"],
++      ])),
++    ).toBe("---\ndue: 2026-12-25\n---\nB\n");
++  });
++
++  test("nested keys and their lines are never touched by a top-level edit", () => {
++    const doc =
++      "---\r\nmetadata:\r\n  icon: private\r\n  cover: c.png\r\nicon: public\r\n---\r\nB\r\n";
++    expect(serializeProps(doc, new Map([["icon", "📚"]]))).toBe(
++      doc.replace("icon: public", "icon: 📚"),
++    );
++  });
++
++  test("a doc without frontmatter gets a fresh block at the head", () => {
++    expect(
++      serializeProps("Body only\n", new Map([["status", "done"]])),
++    ).toBe("---\nstatus: done\n---\nBody only\n");
++    // BOM first, body bytes untouched.
++    expect(
++      serializeProps("\uFEFFBody only\n", new Map([["status", "done"]])),
++    ).toBe("\uFEFF---\nstatus: done\n---\nBody only\n");
++    // A fresh block round-trips back through parseProps.
++    const out = serializeProps("Body only\n", new Map([["status", "done"]]));
++    expect(parseProps(out).props).toEqual([
++      { key: "status", value: "done", kind: "text" },
++    ]);
++  });
++
++  test("a new key is inserted before the closing fence, nothing else shifts", () => {
++    const doc = "---\nstatus: ok\n---\nB\n";
++    expect(serializeProps(doc, new Map([["author", "Ada"]]))).toBe(
++      "---\nstatus: ok\nauthor: Ada\n---\nB\n",
++    );
++    // New keys take their kind from the value shape.
++    expect(serializeProps(doc, new Map([["done", "false"]]))).toBe(
++      "---\nstatus: ok\ndone: false\n---\nB\n",
++    );
++    expect(serializeProps(doc, new Map([["tags", "a\nb"]]))).toBe(
++      "---\nstatus: ok\ntags:\n  - a\n  - b\n---\nB\n",
++    );
++  });
++});
++
++describe("collectFrontmatterKeys", () => {
++  test("scans keys across note contents, deduped and sorted", () => {
++    const keys = collectFrontmatterKeys([
++      "---\nstatus: x\nauthor: A\n---\nB\n",
++      "---\nauthor: B\ntags:\n  - t\n---\nB\n",
++      "no frontmatter here\n",
++    ]);
++    expect(keys).toEqual(["author", "status", "tags"]);
++  });
++});
++
++/** Feeds emitted values back in, exactly like the editor draft path does. */
++function Harness({
++  initial,
++  vaultKeys,
++  onEmit,
++}: {
++  initial: string;
++  vaultKeys?: readonly string[];
++  onEmit: (next: string) => void;
++}) {
++  const [value, setValue] = useState(initial);
++  return (
++    <PropertiesInspector
++      value={value}
++      onChange={(next) => {
++        onEmit(next);
++        setValue(next);
++      }}
++      noteKey="Note.md"
++      vaultKeys={vaultKeys}
++    />
++  );
++}
++
++describe("PropertiesInspector", () => {
++  test("checkbox toggle writes the whole document through onChange", async () => {
++    const onEmit = vi.fn();
++    render(<Harness initial={heartDoc()} onEmit={onEmit} />);
++    const user = userEvent.setup();
++    await user.click(screen.getByLabelText("done"));
++    expect(onEmit).toHaveBeenCalledWith(
++      heartDoc().replace("done: true", "done: false"),
++    );
++  });
++
++  test("date input edits only its own line", () => {
++    const onEmit = vi.fn();
++    render(<Harness initial={heartDoc()} onEmit={onEmit} />);
++    fireEvent.change(screen.getByLabelText("due"), {
++      target: { value: "2026-12-25" },
++    });
++    expect(onEmit).toHaveBeenCalledWith(
++      heartDoc().replace("due: 2026-12-24", "due: 2026-12-25"),
++    );
++  });
++
++  test("list editor writes one item per line as a YAML list", () => {
++    const onEmit = vi.fn();
++    render(<Harness initial={heartDoc()} onEmit={onEmit} />);
++    fireEvent.change(screen.getByLabelText("tags"), {
++      target: { value: "alpha\nbeta\ngamma" },
++    });
++    expect(onEmit).toHaveBeenCalledWith(
++      heartDoc().replace(
++        "tags:" + CRLF + "  - alpha" + CRLF + "  - beta",
++        "tags:" + CRLF + "  - alpha" + CRLF + "  - beta" + CRLF + "  - gamma",
++      ),
++    );
++  });
++
++  test("text input round-trips typing through serializeProps", async () => {
++    const onEmit = vi.fn();
++    render(<Harness initial={heartDoc()} onEmit={onEmit} />);
++    const user = userEvent.setup();
++    const input = screen.getByLabelText("status");
++    await user.type(input, "X");
++    expect(input).toHaveProperty("value", "in-progressX");
++    expect(onEmit).toHaveBeenLastCalledWith(
++      heartDoc().replace("status: in-progress", "status: in-progressX"),
++    );
++  });
++
++  test("+ Add property inserts before the closing fence and searches vault keys", async () => {
++    const onEmit = vi.fn();
++    render(
++      <Harness
++        initial={heartDoc()}
++        vaultKeys={["author", "owner", "status"]}
++        onEmit={onEmit}
++      />,
++    );
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: "+ Add property" }));
++    await user.type(screen.getByLabelText("Property key"), "a");
++    // Keys used in the vault are searchable; keys already in this note are not
++    // re-offered, and non-matching keys are hidden.
++    expect(
++      screen.getByRole("button", { name: "author" }),
++    ).toBeTruthy();
++    expect(screen.queryByRole("button", { name: "status" })).toBeNull();
++    expect(screen.queryByRole("button", { name: "owner" })).toBeNull();
++    await user.click(screen.getByRole("button", { name: "author" }));
++    await user.type(screen.getByLabelText("Property value"), "Ada");
++    await user.click(screen.getByRole("button", { name: "Add" }));
++    expect(onEmit).toHaveBeenLastCalledWith(
++      heartDoc().replace(
++        CRLF + "---" + CRLF + "Body line one",
++        CRLF + "author: Ada" + CRLF + "---" + CRLF + "Body line one",
++      ),
++    );
++  });
++
++  test("the panel collapses and expands", async () => {
++    render(<Harness initial={heartDoc()} onEmit={() => {}} />);
++    const user = userEvent.setup();
++    expect(screen.getByLabelText("status")).toBeTruthy();
++    await user.click(screen.getByRole("button", { name: "Properties" }));
++    expect(screen.queryByLabelText("status")).toBeNull();
++    await user.click(screen.getByRole("button", { name: "Properties" }));
++    expect(screen.getByLabelText("status")).toBeTruthy();
++  });
++});

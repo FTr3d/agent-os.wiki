@@ -1,0 +1,1077 @@
+diff --git a/src/components/NotePreview.tsx b/src/components/NotePreview.tsx
+index 594752c..278a511 100644
+--- a/src/components/NotePreview.tsx
++++ b/src/components/NotePreview.tsx
+@@ -796,7 +796,14 @@ function NoteAnchor({
+     return (
+       <a
+         href={`${NOTE_SCHEME}${encodeURIComponent(path)}`}
+-        className={["note-preview__wikilink", className]
++        className={[
++          "note-preview__wikilink",
++          // Resolved `.md` links share the resolved marker (and therefore the
++          // hover contract) with resolved wikilinks; only the unresolved
++          // shapes stay visually distinct.
++          "note-preview__wikilink--resolved",
++          className,
++        ]
+           .filter(Boolean)
+           .join(" ")}
+         data-wikilink-path={path}
+diff --git a/src/components/Sidebar.tsx b/src/components/Sidebar.tsx
+index 0d2c803..f3bd876 100644
+--- a/src/components/Sidebar.tsx
++++ b/src/components/Sidebar.tsx
+@@ -88,7 +88,7 @@ export function Sidebar({
+               size="sm"
+               aria-current={active === surface ? "page" : undefined}
+               className={cn(
+-                "nav-item h-auto w-full justify-start gap-3 px-3 py-2 text-[13px] max-[760px]:w-auto max-[760px]:justify-center max-[760px]:text-[11px]",
++                "nav-item h-auto w-full justify-start gap-3 px-3 py-2 text-[13px] leading-[1.4] max-[760px]:w-auto max-[760px]:justify-center max-[760px]:text-[11px]",
+                 active === surface && "active",
+               )}
+               onClick={() => onNavigate(surface)}
+@@ -108,7 +108,7 @@ export function Sidebar({
+               type="button"
+               variant="ghost"
+               size="sm"
+-              className="nav-item h-auto w-full justify-start gap-3 px-3 py-2 text-[13px] max-[760px]:hidden"
++              className="nav-item h-auto w-full justify-start gap-3 px-3 py-2 text-[13px] leading-[1.4] max-[760px]:hidden"
+               key={label}
+               disabled
+               title="Coming soon — integration not connected"
+@@ -132,7 +132,7 @@ export function Sidebar({
+           type="button"
+           variant="ghost"
+           size="sm"
+-          className="theme-button h-auto justify-start gap-2 px-3 text-[11px]"
++          className="theme-button h-auto justify-start gap-2 px-3 text-[11px] leading-[1.4]"
+           onClick={toggleTheme}
+         >
+           {light ? (
+@@ -150,7 +150,7 @@ export function Sidebar({
+                 type="button"
+                 variant="ghost"
+                 size="sm"
+-                className="utility-button h-auto justify-start gap-2 px-3 text-[11px]"
++                className="utility-button h-auto justify-start gap-2 px-3 text-[11px] leading-[1.4]"
+                 disabled={
+                   utility.status === "planned" ||
+                   (!utility.render && !utility.run)
+@@ -178,7 +178,7 @@ export function Sidebar({
+             type="button"
+             variant="ghost"
+             size="sm"
+-            className="signout-button h-auto justify-start gap-2 px-3 text-[11px]"
++            className="signout-button h-auto justify-start gap-2 px-3 text-[11px] leading-[1.4]"
+             onClick={onSignOut}
+           >
+             <LogOut aria-hidden="true" size={14} />
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 16fbdd7..f8598f0 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -28,8 +28,20 @@ import {
+   readLocation,
+   writeLocation,
+ } from "../navigation";
++import {
++  readWorkspaceState,
++  writeWorkspaceState,
++} from "../workspaceState";
+ import { FileHistory } from "./FileHistory";
+ import BacklinksPane from "./notes/BacklinksPane";
++import {
++  emptyNoteNavHistory,
++  installNoteNavKeys,
++  noteNavBack,
++  noteNavForward,
++  recordNoteOpen,
++  type NoteNavHistory,
++} from "./notes/navHistory";
+ import NoteEditor from "./notes/NoteEditor";
+ import PageIdentity from "./notes/PageIdentity";
+ import PropertiesInspector from "./notes/PropertiesInspector";
+@@ -559,6 +571,7 @@ export function XWorkspace({
+     >("loading"),
+     [view, setView] = useState<"files" | "trash">("files"),
+     [preview, setPreview] = useState(false),
++    [docFullWidth, setDocFullWidth] = useState(false),
+     [query, setQuery] = useState(""),
+     [directoryFilter, setDirectoryFilter] = useState<string | null>(null),
+     [contentQuery, setContentQuery] = useState(""),
+@@ -679,6 +692,14 @@ export function XWorkspace({
+   // Prevents a workspace-ready rerender from starting a second open for the
+   // same external request while the first one is still in flight.
+   const requestedAttemptRef = useRef<string | null>(null);
++  // The note open history behind Ctrl/Cmd+[ / ]. The stack itself is pure
++  // (`notes/navHistory.ts`); it lives in a ref so recording a view change is
++  // render-free, and the move handler is mirrored through a ref so the
++  // keybindings never hold a stale guard/closure.
++  const navHistoryRef = useRef<NoteNavHistory>(emptyNoteNavHistory());
++  const moveNoteNavRef = useRef<(direction: "back" | "forward") => void>(
++    () => {},
++  );
+   const rootRef = useRef<HTMLElement | null>(null);
+   const mountedRef = useRef(true);
+   const mobileReturnFocusRef = useRef<HTMLElement | null>(null);
+@@ -736,6 +757,27 @@ export function XWorkspace({
+     return () => reportDirty(false);
+   }, [dirty, reportDirty]);
+ 
++  // The document-column preference belongs to the workspace being browsed and
++  // persists in the workspace state JSON; adopting a workspace restores its
++  // own choice.
++  useEffect(() => {
++    setDocFullWidth(
++      readWorkspaceState(workspaceId ?? null).noteFullWidth === true,
++    );
++  }, [workspaceId]);
++
++  // Ctrl/Cmd+[ and Ctrl/Cmd+] walk the note open history. Notes stays mounted
++  // behind other surfaces, so the binding is gated on it being the active one.
++  useEffect(
++    () =>
++      installNoteNavKeys({
++        onBack: () => moveNoteNavRef.current("back"),
++        onForward: () => moveNoteNavRef.current("forward"),
++        enabled: () => surfaceIsActive(),
++      }),
++    [],
++  );
++
+   useEffect(() => {
+     return () => {
+       for (const url of assetUrlsRef.current.values()) {
+@@ -1050,9 +1092,32 @@ export function XWorkspace({
+     }
+   }
+ 
++  /** Record a note view change in the Ctrl/Cmd+[ / ] note open history. */
++  function recordNoteView(path: string) {
++    navHistoryRef.current = recordNoteOpen(navHistoryRef.current, path);
++  }
++
++  /**
++   * Back/forward through the recorded note opens. The stack moves only when
++   * the unsaved-draft guard lets the navigation run, and the reopened target
++   * is marked `fromNavHistory` so it never records a fresh entry.
++   */
++  function moveNoteNav(direction: "back" | "forward") {
++    const move =
++      direction === "back"
++        ? noteNavBack(navHistoryRef.current)
++        : noteNavForward(navHistoryRef.current);
++    if (!move) return;
++    guardThen(() => {
++      navHistoryRef.current = move.history;
++      return openPath(move.path, { fromNavHistory: true });
++    });
++  }
++  moveNoteNavRef.current = moveNoteNav;
++
+   async function openPath(
+     targetPath: string,
+-    options?: { keepHistory?: boolean },
++    options?: { keepHistory?: boolean; fromNavHistory?: boolean },
+   ) {
+     const token = beginSelection();
+     beginSelectionIdentity();
+@@ -1089,6 +1154,7 @@ export function XWorkspace({
+             limit: read.limited?.limit ?? NOTE_READ_MAX_UI,
+           });
+           syncUrl(targetPath, false, canonicalId ?? undefined);
++          if (!options?.fromNavHistory) recordNoteView(targetPath);
+           return;
+         }
+         const next = read.note;
+@@ -1100,6 +1166,7 @@ export function XWorkspace({
+         setMobilePane("editor");
+         if (!options?.keepHistory) setHistoryOpen(false);
+         syncUrl(next.path, false, canonicalId ?? undefined);
++        if (!options?.fromNavHistory) recordNoteView(next.path);
+         return;
+       }
+       setNoteLimit(null);
+@@ -1305,6 +1372,7 @@ export function XWorkspace({
+         setHistoryOpen(false);
+         setMobilePane("editor");
+         syncUrl(next.path, false, canonicalWorkspaceIdRef.current ?? undefined);
++        recordNoteView(next.path);
+         setMessage(isDemo ? "Today's sample note" : "Today's note on disk");
+         await refresh();
+       });
+@@ -2149,6 +2217,10 @@ export function XWorkspace({
+         setHistoryOpen(false);
+         setMobilePane("editor");
+         syncUrl(created.path, false, canonicalWorkspaceIdRef.current ?? undefined);
++        // The created note is a note view change like any other, so Back from
++        // it returns to the source note. The unresolved-path CLICK itself
++        // records nothing — it only opened this form.
++        recordNoteView(created.path);
+         setMessage(isDemo ? "Created in browser" : "Created on disk");
+       }
+       setForm(null);
+@@ -2436,6 +2508,7 @@ export function XWorkspace({
+       ref={rootRef}
+       className="x-layout x-workspace"
+       data-mobile-pane={mobilePane}
++      data-doc-width={docFullWidth ? "full" : "column"}
+     >
+       <aside className="file-pane">
+         <div className="pane-heading">
+@@ -2935,6 +3008,25 @@ export function XWorkspace({
+                   History
+                 </button>
+               </div>
++              <button
++                type="button"
++                className="doc-width-toggle"
++                aria-pressed={docFullWidth}
++                title={
++                  docFullWidth
++                    ? "Fit the document to a reading column"
++                    : "Stretch the document across the pane"
++                }
++                onClick={() => {
++                  const next = !docFullWidth;
++                  setDocFullWidth(next);
++                  writeWorkspaceState(workspaceIdRef.current, {
++                    noteFullWidth: next,
++                  });
++                }}
++              >
++                Full width
++              </button>
+               <button
+                 onClick={() => begin("rename")}
+                 disabled={busy || dirty}
+diff --git a/src/components/note-preview.css b/src/components/note-preview.css
+index 858facd..810e6e8 100644
+--- a/src/components/note-preview.css
++++ b/src/components/note-preview.css
+@@ -5,12 +5,12 @@
+   flex: 1;
+   min-width: 0;
+   padding: 30px 34px 44px;
+-  max-width: 82ch;
++  max-width: 700px;
+   margin: 0 auto;
+   white-space: normal;
+   overflow-wrap: anywhere;
+   color: var(--text);
+-  font-size: 14px;
++  font-size: 16px;
+   line-height: 1.7;
+ }
+ 
+@@ -73,17 +73,22 @@
+   font-style: italic;
+ }
+ 
++/* Link hover is one rule for every link shape — plain links, wikilinks and
++   resolved `.md` links alike carry the connection accent (Task 1's violet
++   `--link`, the same treatment the editor's resolved links get) and
++   strengthen their underline on hover. No other hover state for links. */
+ .note-preview.note-preview--rich a {
+-  color: var(--accent);
++  color: var(--link);
+   text-decoration: underline;
+   text-decoration-thickness: 1px;
+   text-underline-offset: 0.18em;
++  text-decoration-color: color-mix(in srgb, var(--link) 55%, transparent);
+   border-radius: 2px;
+ }
+ 
+ .note-preview.note-preview--rich a:hover {
+-  color: var(--text);
+-  text-decoration-color: var(--accent);
++  color: var(--link);
++  text-decoration-color: var(--link);
+ }
+ 
+ .note-preview.note-preview--rich a:focus-visible,
+@@ -93,8 +98,8 @@
+ }
+ 
+ .note-preview.note-preview--rich .note-preview__wikilink {
+-  color: var(--accent);
+-  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
++  color: var(--link);
++  text-decoration-color: color-mix(in srgb, var(--link) 55%, transparent);
+ }
+ 
+ .note-preview.note-preview--rich .note-preview__wikilink--unresolved,
+diff --git a/src/components/notes/navHistory.ts b/src/components/notes/navHistory.ts
+new file mode 100644
+index 0000000..fffbc73
+--- /dev/null
++++ b/src/components/notes/navHistory.ts
+@@ -0,0 +1,105 @@
++/**
++ * Note open history — the back/forward stack behind `Ctrl/Cmd+[` / `Ctrl/Cmd+]`.
++ *
++ * The stack records note view changes the Notes surface performs (tree opens,
++ * resolved link clicks, backlinks, search hits, external openNote requests,
++ * daily note, create-on-link landings). A click on an unresolved path records
++ * nothing: it opens the create flow and never navigates. History moves
++ * themselves (`noteNavBack` / `noteNavForward`) are handed back as
++ * `fromNavHistory` opens so re-opening a target never records a new entry.
++ *
++ * Pure and DOM-free apart from the two small DOM helpers at the bottom, so the
++ * stack semantics and the key bindings are unit-testable without a component.
++ */
++
++export type NoteNavHistory = {
++  entries: readonly string[];
++  /** Index of the current entry; -1 when the stack is empty. */
++  index: number;
++};
++
++export const NOTE_NAV_HISTORY_LIMIT = 100;
++
++export function emptyNoteNavHistory(): NoteNavHistory {
++  return { entries: [], index: -1 };
++}
++
++/**
++ * Record a note view change. Re-opening the entry already current is a no-op;
++ * any open after a Back truncates the forward tail (browser semantics); the
++ * stack is bounded by dropping the oldest entries.
++ */
++export function recordNoteOpen(
++  history: NoteNavHistory,
++  path: string,
++): NoteNavHistory {
++  if (!path) return history;
++  if (history.entries[history.index] === path) return history;
++  const entries = [...history.entries.slice(0, history.index + 1), path];
++  const dropped = Math.max(0, entries.length - NOTE_NAV_HISTORY_LIMIT);
++  return {
++    entries: entries.slice(dropped),
++    index: entries.length - dropped - 1,
++  };
++}
++
++export function noteNavBack(
++  history: NoteNavHistory,
++): { history: NoteNavHistory; path: string } | null {
++  if (history.index <= 0 || history.index >= history.entries.length) {
++    return null;
++  }
++  const index = history.index - 1;
++  return { history: { entries: history.entries, index }, path: history.entries[index] };
++}
++
++export function noteNavForward(
++  history: NoteNavHistory,
++): { history: NoteNavHistory; path: string } | null {
++  if (history.index < 0 || history.index + 1 >= history.entries.length) {
++    return null;
++  }
++  const index = history.index + 1;
++  return { history: { entries: history.entries, index }, path: history.entries[index] };
++}
++
++export type NoteNavKey = "back" | "forward";
++
++/**
++ * `Ctrl/Cmd+[` is Back and `Ctrl/Cmd+]` is Forward. Alt or Shift chords are
++ * left to the browser/other owners, as are the bare keys.
++ */
++export function noteNavDirection(event: {
++  key: string;
++  ctrlKey: boolean;
++  metaKey: boolean;
++  altKey: boolean;
++  shiftKey: boolean;
++}): NoteNavKey | null {
++  if (event.altKey || event.shiftKey) return null;
++  if (!event.ctrlKey && !event.metaKey) return null;
++  if (event.key === "[") return "back";
++  if (event.key === "]") return "forward";
++  return null;
++}
++
++/**
++ * Window-level keybinding owner. `enabled` gates the binding (the Notes
++ * surface may be mounted but hidden behind another surface); the returned
++ * function removes the listener.
++ */
++export function installNoteNavKeys(options: {
++  onBack: () => void;
++  onForward: () => void;
++  enabled?: () => boolean;
++}): () => void {
++  const handler = (event: KeyboardEvent) => {
++    const direction = noteNavDirection(event);
++    if (!direction) return;
++    if (options.enabled && !options.enabled()) return;
++    event.preventDefault();
++    (direction === "back" ? options.onBack : options.onForward)();
++  };
++  window.addEventListener("keydown", handler);
++  return () => window.removeEventListener("keydown", handler);
++}
+diff --git a/src/styles.css b/src/styles.css
+index cd26db3..906d3a3 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -10,8 +10,8 @@
+     background: var(--bg);
+     color: var(--text);
+     font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+-    font-size: 14px;
+-    line-height: 1.55;
++    font-size: 13px;
++    line-height: 1.4;
+   }
+   button,
+   input,
+@@ -228,7 +228,7 @@
+     margin-left: auto;
+     border: 1px solid var(--border);
+     padding: 1px 5px;
+-    border-radius: 4px;
++    border-radius: 6px;
+   }
+   .sidebar-bottom {
+     margin-top: auto;
+@@ -383,7 +383,7 @@
+     display: inline-flex;
+     align-items: center;
+     font-size: 9px;
+-    border-radius: 4px;
++    border-radius: 6px;
+     padding: 4px 7px;
+     gap: 5px;
+   }
+@@ -503,7 +503,7 @@
+   .kanban-column {
+     background: var(--surface);
+     border: 1px solid var(--border);
+-    border-radius: 8px;
++    border-radius: 10px;
+     min-height: 400px;
+   }
+   .kanban-column > header {
+@@ -539,7 +539,7 @@
+   .task-card {
+     background: var(--raised);
+     border: 1px solid var(--border);
+-    border-radius: 5px;
++    border-radius: 10px;
+     padding: 14px;
+     margin-bottom: 10px;
+   }
+@@ -586,7 +586,7 @@
+   .task-form {
+     border: 1px solid var(--border);
+     background: var(--surface);
+-    border-radius: 8px;
++    border-radius: 10px;
+     padding: 24px;
+     margin-bottom: 24px;
+     display: grid;
+@@ -615,7 +615,7 @@
+     display: grid;
+     grid-template-columns: 245px minmax(0, 1fr);
+     border: 1px solid var(--border);
+-    border-radius: 8px;
++    border-radius: 10px;
+     min-height: 580px;
+     overflow: hidden;
+     background: var(--surface);
+@@ -694,7 +694,7 @@
+     border: 0;
+     width: 100%;
+     text-align: left;
+-    border-radius: 4px;
++    border-radius: 6px;
+     padding: 8px;
+     font-size: 11px;
+     overflow-wrap: anywhere;
+@@ -768,10 +768,10 @@
+     border-radius: 0;
+     background: transparent;
+     color: var(--text);
+-    line-height: 1.9;
++    line-height: 1.7;
+     resize: vertical;
+     font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+-    font-size: 12px;
++    font-size: 16px;
+   }
+   .markdown-editor:focus-visible {
+     outline-offset: -4px;
+@@ -840,7 +840,7 @@
+     height: 18px;
+     padding: 0;
+     border: 0;
+-    border-radius: 4px;
++    border-radius: 6px;
+     background: transparent;
+     color: var(--muted);
+     font-family: inherit;
+@@ -887,7 +887,7 @@
+     overflow-y: auto;
+     padding: 6px;
+     border: 1px solid var(--border);
+-    border-radius: 8px;
++    border-radius: 10px;
+     background: var(--raised);
+     color: var(--text);
+   }
+@@ -1111,7 +1111,7 @@
+     display: grid;
+     grid-template-columns: minmax(250px, 1fr) minmax(0, 1.5fr);
+     border: 1px solid var(--border);
+-    border-radius: 8px;
++    border-radius: 10px;
+     overflow: hidden;
+     min-height: 570px;
+     background: var(--surface);
+@@ -1423,7 +1423,7 @@
+   .project-card {
+     background: var(--surface);
+     border: 1px solid var(--border);
+-    border-radius: 8px;
++    border-radius: 10px;
+     padding: 20px;
+     display: flex;
+     flex-direction: column;
+@@ -1565,7 +1565,7 @@
+     display: grid;
+     grid-template-columns: 280px minmax(0, 1fr);
+     border: 1px solid var(--border);
+-    border-radius: 8px;
++    border-radius: 10px;
+     overflow: hidden;
+     min-height: 560px;
+     background: var(--surface);
+@@ -1597,7 +1597,7 @@
+     font-size: 9px;
+     min-height: 26px;
+     padding: 3px 7px;
+-    border-radius: 5px;
++    border-radius: 6px;
+     background: transparent;
+     color: var(--muted);
+     border: 1px solid transparent;
+@@ -1900,7 +1900,7 @@
+     display: grid;
+     grid-template-columns: 340px minmax(0, 1fr);
+     border: 1px solid var(--border);
+-    border-radius: 8px;
++    border-radius: 10px;
+     min-height: 620px;
+     overflow: hidden;
+     background: var(--surface);
+@@ -1981,7 +1981,7 @@
+     letter-spacing: 0.06em;
+     text-transform: uppercase;
+     padding: 3px 7px;
+-    border-radius: 4px;
++    border-radius: 6px;
+     border: 1px solid var(--border);
+     color: var(--muted);
+     white-space: nowrap;
+@@ -2318,7 +2318,7 @@
+   }
+   .surface-loading {
+     border: 1px solid var(--border);
+-    border-radius: 8px;
++    border-radius: 10px;
+     background: var(--surface);
+     padding: 28px;
+     color: var(--muted);
+@@ -2428,3 +2428,29 @@
+     }
+   }
+ }
++
++/* -------------------------------------------------------------------------
++ * Unified document type scale and column, deliberately OUTSIDE the layers.
++ * CodeMirror's injected theme (NoteEditor) and NotePreview's own stylesheet
++ * are unlayered, so layered rules can never win over them; unlayered rules
++ * with higher specificity can. Every rule below names what it overrides.
++ * ---------------------------------------------------------------------- */
++
++/* Editor body 16px/1.7 over CodeMirror's injected 12px/1.9 scroller type. */
++.markdown-editor.cm-editor .cm-scroller {
++  font-size: 16px;
++  line-height: 1.7;
++}
++
++/* ~700px document column; the Notes toolbar's Full width toggle (persisted
++   per workspace in the workspace state JSON) lifts it. */
++.x-workspace[data-doc-width="column"] .markdown-editor,
++.x-workspace[data-doc-width="column"] .note-preview.note-preview--rich {
++  max-width: 700px;
++  margin-left: auto;
++  margin-right: auto;
++}
++.x-workspace[data-doc-width="full"] .markdown-editor,
++.x-workspace[data-doc-width="full"] .note-preview.note-preview--rich {
++  max-width: none;
++}
+diff --git a/src/workspaceState.ts b/src/workspaceState.ts
+new file mode 100644
+index 0000000..312ab2f
+--- /dev/null
++++ b/src/workspaceState.ts
+@@ -0,0 +1,77 @@
++/**
++ * Per-workspace UI state. One JSON document in browser storage maps workspace
++ * id -> the small surface preferences that should survive a reload for that
++ * workspace (the Notes document-column / full-width choice). Unknown or
++ * blocked storage degrades to an in-memory map — the toggle still works for
++ * the session, it just cannot survive a reload.
++ *
++ * This is the app's workspace state JSON: a single key, read and written whole,
++ * with per-workspace entries. Nothing here is server state.
++ */
++
++export type WorkspaceUiState = {
++  /** Notes document column: true stretches the document across the pane. */
++  noteFullWidth?: boolean;
++};
++
++const STORAGE_KEY = "***";
++
++type WorkspaceStateDocument = Record<string, WorkspaceUiState>;
++
++/** Session fallback when localStorage is unavailable (blocked storage). */
++const memory = new Map<string, WorkspaceUiState>();
++let storageBlocked = false;
++
++function readDocument(): WorkspaceStateDocument {
++  const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
++  if (!raw) return {};
++  const parsed: unknown = JSON.parse(raw);
++  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
++  const document: WorkspaceStateDocument = {};
++  for (const [key, value] of Object.entries(parsed)) {
++    if (value && typeof value === "object" && !Array.isArray(value)) {
++      document[key] = value as WorkspaceUiState;
++    }
++  }
++  return document;
++}
++
++function writeDocument(document: WorkspaceStateDocument): void {
++  globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(document));
++}
++
++function keyFor(workspaceId: string | null | undefined): string {
++  return workspaceId ? workspaceId : "default";
++}
++
++export function readWorkspaceState(
++  workspaceId: string | null | undefined,
++): WorkspaceUiState {
++  const key = keyFor(workspaceId);
++  if (storageBlocked) return { ...memory.get(key) };
++  try {
++    return { ...(readDocument()[key] ?? {}) };
++  } catch {
++    storageBlocked = true;
++    return { ...memory.get(key) };
++  }
++}
++
++export function writeWorkspaceState(
++  workspaceId: string | null | undefined,
++  patch: Partial<WorkspaceUiState>,
++): WorkspaceUiState {
++  const key = keyFor(workspaceId);
++  const next = { ...readWorkspaceState(key), ...patch };
++  memory.set(key, next);
++  if (!storageBlocked) {
++    try {
++      const document = readDocument();
++      document[key] = next;
++      writeDocument(document);
++    } catch {
++      storageBlocked = true;
++    }
++  }
++  return next;
++}
+diff --git a/tests/note-nav-history-wiring.test.tsx b/tests/note-nav-history-wiring.test.tsx
+new file mode 100644
+index 0000000..89507ed
+--- /dev/null
++++ b/tests/note-nav-history-wiring.test.tsx
+@@ -0,0 +1,164 @@
++// @vitest-environment jsdom
++import React from "react";
++import { cleanup, render, screen, waitFor } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { XWorkspace } from "../src/components/XWorkspace";
++
++/**
++ * Nav-history wiring for the Notes surface: resolved opens record the note
++ * open history behind Ctrl/Cmd+[ / ]; an unresolved-path click records
++ * nothing (it opens the create flow), while the created note's landing is a
++ * normal note view change so Back returns to the source note.
++ */
++const h = vi.hoisted(() => ({
++  noteCalls: [] as string[],
++  contents: {
++    "Alpha.md": "# Alpha\n\nJump to [[Beta]].\n",
++    "Beta.md": "# Beta\n\nMake [[Missing]].\n",
++    "Missing.md": "# Missing\n",
++  } as Record<string, string>,
++}));
++
++vi.mock("../src/api", () => ({
++  isDemo: false,
++  api: {
++    workspace: async () => ({
++      id: "ws-1",
++      name: "Vault",
++      root: "/tmp/vault",
++      excludes: [],
++      dailyPattern: "Daily/YYYY-MM-DD.md",
++    }),
++    entries: async () =>
++      ["Alpha.md", "Beta.md"].map((path) => ({ path, kind: "file" as const })),
++    trashList: async () => [],
++    filesPage: async () => ({ files: [], nextCursor: null, warnings: [] }),
++    noteMetadata: async (path: string) => ({
++      path,
++      kind: "text" as const,
++      size: 20,
++      mediaType: "text/markdown",
++      revision: `rev-${path}`,
++      revisionDeferred: false,
++    }),
++    noteBounded: async (path: string) => {
++      h.noteCalls.push(path);
++      return {
++        path,
++        content: h.contents[path] ?? `# ${path}\n`,
++        revision: `rev-${path}`,
++      };
++    },
++    linkSettings: async () => ({
++      workspaceId: "ws-1",
++      useMarkdownLinks: false,
++      newLinkFormat: "shortest" as const,
++      source: "default" as const,
++      detail: "",
++    }),
++    getBacklinks: async () => ({ linked: [], unlinked: [] }),
++    create: async (path: string) => ({
++      path,
++      content: h.contents[path] ?? "",
++      revision: `rev-${path}`,
++    }),
++    save: async (note: { path: string }, content: string) => ({
++      path: note.path,
++      content,
++      revision: `rev-${note.path}-saved`,
++    }),
++  },
++}));
++
++function pressNavKey(key: "[" | "]") {
++  window.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey: true }));
++}
++
++async function openNote(
++  user: ReturnType<typeof userEvent.setup>,
++  name: string,
++) {
++  const row = await screen.findByRole("button", { name });
++  await user.click(row);
++  await screen.findByRole("heading", { name });
++}
++
++beforeEach(() => {
++  h.noteCalls.length = 0;
++});
++
++afterEach(() => {
++  cleanup();
++  vi.restoreAllMocks();
++});
++
++describe("note open history wiring", () => {
++  it("Ctrl/Cmd+[ and ] walk back and forward through opened notes", async () => {
++    const user = userEvent.setup();
++    render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
++    await openNote(user, "Alpha.md");
++    await openNote(user, "Beta.md");
++
++    pressNavKey("[");
++    await screen.findByRole("heading", { name: "Alpha.md" });
++
++    pressNavKey("]");
++    await screen.findByRole("heading", { name: "Beta.md" });
++  });
++
++  it("an unresolved-path click records nothing, the created note's landing does", async () => {
++    const user = userEvent.setup();
++    render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
++    await openNote(user, "Alpha.md");
++    await openNote(user, "Beta.md");
++
++    await user.click(screen.getByRole("button", { name: "Preview" }));
++    const unresolved = await screen.findByRole("button", {
++      name: "Create note? Missing",
++    });
++    await user.click(unresolved);
++
++    // The click only opened the create form. If it had recorded the
++    // unresolved target as an open, Back would stop on Beta instead of
++    // continuing to Alpha.
++    pressNavKey("[");
++    await screen.findByRole("heading", { name: "Alpha.md" });
++    expect(h.noteCalls).not.toContain("Missing.md");
++
++    // Return to Beta, follow the same unresolved link, and create the note.
++    pressNavKey("]");
++    await screen.findByRole("heading", { name: "Beta.md" });
++    await user.click(screen.getByRole("button", { name: "Preview" }));
++    await user.click(
++      await screen.findByRole("button", { name: "Create note? Missing" }),
++    );
++    await user.click(screen.getByRole("button", { name: "Create note" }));
++    await screen.findByRole("heading", { name: "Missing.md" });
++
++    // The landing is a note view change: Back returns to the source note.
++    pressNavKey("[");
++    await screen.findByRole("heading", { name: "Beta.md" });
++    pressNavKey("[");
++    await screen.findByRole("heading", { name: "Alpha.md" });
++    expect(h.noteCalls).not.toContain("Missing.md");
++  });
++
++  it("re-opening the current note does not grow the history", async () => {
++    const user = userEvent.setup();
++    render(<XWorkspace reportDirty={() => {}} requestedPath={null} />);
++    await openNote(user, "Alpha.md");
++    await openNote(user, "Beta.md");
++    await openNote(user, "Beta.md");
++
++    pressNavKey("[");
++    await screen.findByRole("heading", { name: "Alpha.md" });
++    // Bottom of the stack: another Back must not move or re-read.
++    const calls = h.noteCalls.length;
++    pressNavKey("[");
++    await waitFor(() =>
++      expect(screen.getByRole("heading", { name: "Alpha.md" })).toBeTruthy(),
++    );
++    expect(h.noteCalls.length).toBe(calls);
++  });
++});
+diff --git a/tests/note-nav-history.test.ts b/tests/note-nav-history.test.ts
+new file mode 100644
+index 0000000..19bc83d
+--- /dev/null
++++ b/tests/note-nav-history.test.ts
+@@ -0,0 +1,139 @@
++// @vitest-environment jsdom
++import { describe, expect, it, vi } from "vitest";
++import {
++  NOTE_NAV_HISTORY_LIMIT,
++  emptyNoteNavHistory,
++  installNoteNavKeys,
++  noteNavBack,
++  noteNavDirection,
++  noteNavForward,
++  recordNoteOpen,
++} from "../src/components/notes/navHistory";
++
++describe("note nav history stack", () => {
++  it("records opens in order and starts empty", () => {
++    let history = emptyNoteNavHistory();
++    expect(noteNavBack(history)).toBeNull();
++    expect(noteNavForward(history)).toBeNull();
++    history = recordNoteOpen(history, "A.md");
++    history = recordNoteOpen(history, "B.md");
++    expect(history.entries).toEqual(["A.md", "B.md"]);
++    expect(history.index).toBe(1);
++  });
++
++  it("re-opening the current entry is a no-op", () => {
++    let history = recordNoteOpen(emptyNoteNavHistory(), "A.md");
++    history = recordNoteOpen(history, "A.md");
++    expect(history.entries).toEqual(["A.md"]);
++  });
++
++  it("back and forward move through the stack and stop at the edges", () => {
++    let history = emptyNoteNavHistory();
++    history = recordNoteOpen(history, "A.md");
++    history = recordNoteOpen(history, "B.md");
++    history = recordNoteOpen(history, "C.md");
++
++    const back = noteNavBack(history)!;
++    expect(back.path).toBe("B.md");
++    expect(back.history.index).toBe(1);
++    const back2 = noteNavBack(back.history)!;
++    expect(back2.path).toBe("A.md");
++    expect(noteNavBack(back2.history)).toBeNull();
++
++    const forward = noteNavForward(back2.history)!;
++    expect(forward.path).toBe("B.md");
++    const forward2 = noteNavForward(forward.history)!;
++    expect(forward2.path).toBe("C.md");
++    expect(noteNavForward(forward2.history)).toBeNull();
++  });
++
++  it("recording after a Back truncates the forward tail", () => {
++    let history = emptyNoteNavHistory();
++    history = recordNoteOpen(history, "A.md");
++    history = recordNoteOpen(history, "B.md");
++    const back = noteNavBack(history)!;
++    history = recordNoteOpen(back.history, "C.md");
++    expect(history.entries).toEqual(["A.md", "C.md"]);
++    expect(history.index).toBe(1);
++    expect(noteNavForward(history)).toBeNull();
++  });
++
++  it("keeps the stack bounded and the index on the newest entry", () => {
++    let history = emptyNoteNavHistory();
++    for (let n = 0; n < NOTE_NAV_HISTORY_LIMIT + 25; n += 1) {
++      history = recordNoteOpen(history, `note-${n}.md`);
++    }
++    expect(history.entries.length).toBe(NOTE_NAV_HISTORY_LIMIT);
++    expect(history.entries[history.index]).toBe(
++      `note-${NOTE_NAV_HISTORY_LIMIT + 24}.md`,
++    );
++  });
++
++  it("ignores empty paths", () => {
++    const history = recordNoteOpen(emptyNoteNavHistory(), "");
++    expect(history.entries).toEqual([]);
++    expect(history.index).toBe(-1);
++  });
++});
++
++describe("note nav key bindings", () => {
++  const chord = (
++    key: string,
++    mods: Partial<KeyboardEventInit> = {},
++  ): KeyboardEvent => new KeyboardEvent("keydown", { key, ...mods });
++
++  it("maps Ctrl/Cmd+[ to back and Ctrl/Cmd+] to forward", () => {
++    expect(noteNavDirection(chord("[", { ctrlKey: true }))).toBe("back");
++    expect(noteNavDirection(chord("[", { metaKey: true }))).toBe("back");
++    expect(noteNavDirection(chord("]", { ctrlKey: true }))).toBe("forward");
++    expect(noteNavDirection(chord("]", { metaKey: true }))).toBe("forward");
++  });
++
++  it("leaves bare keys and Alt/Shift chords alone", () => {
++    expect(noteNavDirection(chord("["))).toBeNull();
++    expect(noteNavDirection(chord("]"))).toBeNull();
++    expect(noteNavDirection(chord("[", { ctrlKey: true, altKey: true }))).toBeNull();
++    expect(noteNavDirection(chord("]", { metaKey: true, shiftKey: true }))).toBeNull();
++    expect(noteNavDirection(chord("k", { ctrlKey: true }))).toBeNull();
++  });
++
++  it("dispatches through the installer, honors the gate, and uninstalls", () => {
++    const onBack = vi.fn();
++    const onForward = vi.fn();
++    let enabled = true;
++    const uninstall = installNoteNavKeys({
++      onBack,
++      onForward,
++      enabled: () => enabled,
++    });
++
++    window.dispatchEvent(chord("[", { ctrlKey: true }));
++    window.dispatchEvent(chord("]", { metaKey: true }));
++    expect(onBack).toHaveBeenCalledTimes(1);
++    expect(onForward).toHaveBeenCalledTimes(1);
++
++    enabled = false;
++    window.dispatchEvent(chord("[", { ctrlKey: true }));
++    expect(onBack).toHaveBeenCalledTimes(1);
++
++    enabled = true;
++    uninstall();
++    window.dispatchEvent(chord("[", { ctrlKey: true }));
++    expect(onBack).toHaveBeenCalledTimes(1);
++  });
++
++  it("prevents the browser default only when it owns the chord", () => {
++    const uninstall = installNoteNavKeys({
++      onBack: () => {},
++      onForward: () => {},
++    });
++    const owned = chord("[", { ctrlKey: true, cancelable: true });
++    window.dispatchEvent(owned);
++    expect(owned.defaultPrevented).toBe(true);
++
++    const foreign = chord("k", { ctrlKey: true, cancelable: true });
++    window.dispatchEvent(foreign);
++    expect(foreign.defaultPrevented).toBe(false);
++    uninstall();
++  });
++});
+diff --git a/tests/workspace-state.test.ts b/tests/workspace-state.test.ts
+new file mode 100644
+index 0000000..1de1bb9
+--- /dev/null
++++ b/tests/workspace-state.test.ts
+@@ -0,0 +1,56 @@
++// @vitest-environment jsdom
++import { beforeEach, describe, expect, it } from "vitest";
++import {
++  readWorkspaceState,
++  writeWorkspaceState,
++} from "../src/workspaceState";
++
++const STORAGE_KEY = "***";
++
++beforeEach(() => {
++  localStorage.clear();
++});
++
++describe("per-workspace UI state JSON", () => {
++  it("stores preferences per workspace id in one JSON document", () => {
++    writeWorkspaceState("ws-a", { noteFullWidth: true });
++    writeWorkspaceState("ws-b", { noteFullWidth: false });
++    expect(readWorkspaceState("ws-a").noteFullWidth).toBe(true);
++    expect(readWorkspaceState("ws-b").noteFullWidth).toBe(false);
++
++    const raw = localStorage.getItem(STORAGE_KEY);
++    expect(raw, "one workspace state JSON document").toBeTruthy();
++    const parsed = JSON.parse(raw!) as Record<string, unknown>;
++    expect(parsed["ws-a"]).toEqual({ noteFullWidth: true });
++    expect(parsed["ws-b"]).toEqual({ noteFullWidth: false });
++  });
++
++  it("keeps an unregistered (default) workspace separate from named ones", () => {
++    writeWorkspaceState(null, { noteFullWidth: true });
++    writeWorkspaceState("ws-a", { noteFullWidth: false });
++    expect(readWorkspaceState(null).noteFullWidth).toBe(true);
++    expect(readWorkspaceState(undefined).noteFullWidth).toBe(true);
++    expect(readWorkspaceState("ws-a").noteFullWidth).toBe(false);
++    expect(readWorkspaceState("ws-unknown").noteFullWidth).toBeUndefined();
++  });
++
++  it("merges patches instead of dropping other fields", () => {
++    writeWorkspaceState("ws-a", { noteFullWidth: true });
++    const state = writeWorkspaceState("ws-a", {});
++    expect(state.noteFullWidth).toBe(true);
++  });
++
++  it("survives a reload by reading the persisted document", () => {
++    writeWorkspaceState("ws-a", { noteFullWidth: true });
++    // No module reload available here: the reader goes through storage each
++    // call, so a fresh read is the same code path a new page load takes.
++    expect(readWorkspaceState("ws-a").noteFullWidth).toBe(true);
++  });
++
++  it("ignores corrupt documents instead of throwing", () => {
++    localStorage.setItem(STORAGE_KEY, "{not json");
++    expect(readWorkspaceState("corrupt-probe")).toEqual({});
++    localStorage.setItem(STORAGE_KEY, JSON.stringify(["nope"]));
++    expect(readWorkspaceState("corrupt-probe")).toEqual({});
++  });
++});

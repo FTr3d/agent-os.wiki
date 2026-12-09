@@ -1,0 +1,570 @@
+diff --git a/src/components/NotePreview.tsx b/src/components/NotePreview.tsx
+index 86927b4..a6a74dc 100644
+--- a/src/components/NotePreview.tsx
++++ b/src/components/NotePreview.tsx
+@@ -11,6 +11,8 @@ import {
+ } from "react";
+ import Markdown, { type Components } from "react-markdown";
+ import remarkGfm from "remark-gfm";
++import remarkParse from "remark-parse";
++import { unified } from "unified";
+ import { isSafeNotePath } from "../navigation";
+ import {
+   scheduleHideNoteHoverPreview,
+@@ -79,12 +81,14 @@ export type NotePreviewProps = {
+    */
+   onCreateNote?: (target: string) => void;
+   /**
+-   * Embed recursion options (`![[...]]` transclusion). Without it embeds
+-   * fall back to plain wikilink rendering; with it an embed renders the
+-   * target note's content via `NotePreview` recursively at `depth + 1`,
+-   * read-only, wrapped in a card with a source chip — while a self-embed, a
+-   * cycle, a depth overflow or an unresolved target renders an inert chip
+-   * labeled `embed: <target>`.
++   * Embed recursion options (`![[...]]` transclusion). Optional: omitted,
++   * embeds still render with root defaults (`depth: 0`, `maxDepth: 2`, the
++   * preview's own `onOpenNote`) so every caller gets transclusion without
++   * prop changes; pass it explicitly to control the recursion depth. An
++   * embed renders the target note's content via `NotePreview` recursively at
++   * `depth + 1`, read-only, wrapped in a card with a source chip — while a
++   * self-embed, a cycle, a depth overflow or an unresolved target renders an
++   * inert chip labeled `embed: <target>`.
+    */
+   embed?: EmbedOptions;
+ };
+@@ -94,6 +98,8 @@ type MdNode = {
+   value?: string;
+   url?: string;
+   title?: string | null;
++  /** Heading level (ATX and setext share the `heading` type). */
++  depth?: number;
+   children?: MdNode[];
+   data?: Record<string, unknown>;
+   position?: {
+@@ -648,6 +654,7 @@ function splitTextNode(
+   node: MdNode,
+   source: string,
+   options: WikiOptions,
++  allowEmbed = true,
+ ): MdNode[] {
+   const value = node.value ?? "";
+   const out: MdNode[] = [];
+@@ -670,9 +677,11 @@ function splitTextNode(
+     }
+     // `![[...]]` is an embed when the `!` immediately before `[[` was not
+     // escaped. The `!` is consumed into the embed node so the rendered
+-    // output never shows it.
++    // output never shows it. `typed` keeps the inner text EXACTLY as typed;
++    // only the resolver input (`parsed`) is normalized.
+     const marker = open - 1;
+     const isEmbed =
++      allowEmbed &&
+       options.embed !== undefined &&
+       marker >= 0 &&
+       value[marker] === "!" &&
+@@ -682,7 +691,7 @@ function splitTextNode(
+       out.push({ type: "text", value: value.slice(emitted, textEnd) });
+     }
+     if (isEmbed) {
+-      out.push(noteEmbedNode(inner.trim(), parsed.target, parsed.heading));
++      out.push(noteEmbedNode(inner, parsed.target, parsed.heading));
+       cursor = close + 2;
+       emitted = cursor;
+       continue;
+@@ -720,11 +729,19 @@ function splitTextNode(
+   return out;
+ }
+ 
++/**
++ * Embed nodes are block content: inside a link label, a link reference or a
++ * heading they must never be created (a card cannot nest there and the
++ * container cannot be split) — those spots keep the plain wikilink fallback.
++ */
++const EMBED_BLOCKED_NODES = new Set(["heading", "link", "linkReference"]);
++
+ function walkTree(
+   parent: MdNode,
+   source: string,
+   options: WikiOptions,
+   insideLink = false,
++  embedBlocked = false,
+ ): void {
+   if (!parent.children) return;
+   const next: MdNode[] = [];
+@@ -734,7 +751,7 @@ function walkTree(
+       typeof child.value === "string" &&
+       !insideLink
+     ) {
+-      next.push(...splitTextNode(child, source, options));
++      next.push(...splitTextNode(child, source, options, !embedBlocked));
+       continue;
+     }
+     if (
+@@ -743,22 +760,71 @@ function walkTree(
+       child.type !== "inlineCode" &&
+       child.type !== "html"
+     ) {
+-      walkTree(child, source, options, insideLink || child.type === "link");
++      walkTree(
++        child,
++        source,
++        options,
++        insideLink || child.type === "link",
++        embedBlocked || EMBED_BLOCKED_NODES.has(child.type),
++      );
+     }
+     next.push(child);
+   }
+   parent.children = next;
+ }
+ 
++/** Inline hosts that can be split around a lifted embed node. */
++const EMBED_SPLITTABLE_NODES = new Set(["paragraph", "emphasis", "strong", "delete"]);
++
++/**
++ * Lift embed nodes out of inline content. An embed card is block content, so
++ * a paragraph (or inline wrapper) containing one splits into pieces — each
++ * run re-wrapped in a node of the same type, embeds passed through at block
++ * level. This keeps the cards (and the block content they render) out of
++ * `<p>`-shaped content models instead of nesting blocks inside them.
++ */
++function liftEmbeds(node: MdNode): MdNode[] {
++  if (node.type === "noteEmbed" || !node.children) return [node];
++  const pieces = node.children.flatMap(liftEmbeds);
++  const splittable = EMBED_SPLITTABLE_NODES.has(node.type);
++  if (!splittable || !pieces.some((piece) => piece.type === "noteEmbed")) {
++    node.children = pieces;
++    return [node];
++  }
++  const out: MdNode[] = [];
++  let run: MdNode[] = [];
++  const flush = (): void => {
++    if (run.length) {
++      out.push({ ...node, children: run });
++      run = [];
++    }
++  };
++  for (const piece of pieces) {
++    if (piece.type === "noteEmbed") {
++      flush();
++      out.push(piece);
++    } else {
++      run.push(piece);
++    }
++  }
++  flush();
++  return out;
++}
++
+ /**
+  * Obsidian-compatible `[[note|label]]` / `[[note#heading]]` support as a real
+  * mdast transform. Only text nodes are examined, so fenced and inline code
+  * stay literal, and resolution goes through the caller's configured resolver.
++ * Embed nodes are lifted out of their inline containers afterwards so the
++ * embed card always renders as a sibling block, never inside a `<p>`.
+  */
+ function remarkWikiLinks(options: WikiOptions) {
+   return () => (tree: MdNode, file?: { value?: unknown }): void => {
+     const source = typeof file?.value === "string" ? file.value : "";
+     walkTree(tree, source, options);
++    if (tree.children) {
++      tree.children = tree.children.flatMap(liftEmbeds);
++    }
+   };
+ }
+ 
+@@ -982,10 +1048,24 @@ function NoteTable({ children }: { children?: ReactNode }) {
+   );
+ }
+ 
++/** The remark stack for heading-section extraction (same as the renderer). */
++const sectionProcessor = unified().use(remarkParse).use(remarkGfm);
++
++/**
++ * The plain text of a node and its children (`text` / `inlineCode` values).
++ */
++function nodeText(node: MdNode): string {
++  if (typeof node.value === "string") return node.value;
++  return (node.children ?? []).map(nodeText).join("");
++}
++
+ /**
+- * The section under `heading` — its heading line through the line before the
+- * next heading of the same or a higher level — or `null` when the note has no
+- * such heading. A missing section is never guessed.
++ * The section under `heading` — the heading's own block through the block
++ * before the next heading of the same or a higher level — or `null` when the
++ * note has no such heading. Derived from the SAME remark stack the preview
++ * renders with (never a raw-text re-scan): ATX and setext headings are
++ * `heading` nodes (both resolve), while `# ...` lines inside fenced code are
++ * `code` nodes and never match. A missing section is never guessed.
+  */
+ export function extractHeadingSection(
+   content: string,
+@@ -993,27 +1073,25 @@ export function extractHeadingSection(
+ ): string | null {
+   const slug = headingSlug(heading);
+   if (!slug) return null;
+-  const lines = content.split("\n");
+-  let start = -1;
++  const root = sectionProcessor.parse(content) as unknown as MdNode;
++  let start: number | null = null;
+   let level = 0;
+-  for (let i = 0; i < lines.length; i++) {
+-    const match = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(lines[i]);
+-    if (match && headingSlug(match[2]) === slug) {
+-      start = i;
+-      level = match[1].length;
+-      break;
++  for (const block of root.children ?? []) {
++    const from = block.position?.start?.offset;
++    if (typeof from !== "number") continue;
++    const isHeading = block.type === "heading";
++    if (start === null) {
++      if (isHeading && headingSlug(nodeText(block)) === slug) {
++        start = from;
++        level = block.depth ?? 1;
++      }
++      continue;
+     }
+-  }
+-  if (start === -1) return null;
+-  let end = lines.length;
+-  for (let i = start + 1; i < lines.length; i++) {
+-    const match = /^(#{1,6})\s+/.exec(lines[i]);
+-    if (match && match[1].length <= level) {
+-      end = i;
+-      break;
++    if (isHeading && (block.depth ?? 1) <= level) {
++      return content.slice(start, from);
+     }
+   }
+-  return lines.slice(start, end).join("\n");
++  return start === null ? null : content.slice(start);
+ }
+ 
+ /**
+@@ -1225,6 +1303,14 @@ export function NotePreview({
+   onCreateNote,
+   embed,
+ }: NotePreviewProps) {
++  // Root embed options live here so EVERY caller (XWorkspace's preview, the
++  // hover card, the demo) gets transclusion without threading props: an
++  // explicit `embed` overrides the defaults for recursion tests.
++  const embedOptions: EmbedOptions = useMemo(
++    () => embed ?? { depth: 0, maxDepth: EMBED_MAX_DEPTH, onOpenNote, ancestors: [] },
++    [embed, onOpenNote],
++  );
++
+   const remarkPlugins = useMemo(
+     () => [
+       remarkGfm,
+@@ -1233,10 +1319,10 @@ export function NotePreview({
+         onOpenNote,
+         resolveNotePath,
+         onCreateNote,
+-        embed,
++        embed: embedOptions,
+       }),
+     ],
+-    [currentPath, onOpenNote, resolveNotePath, onCreateNote, embed],
++    [currentPath, onOpenNote, resolveNotePath, onCreateNote, embedOptions],
+   );
+ 
+   const components = useMemo<Components>(
+@@ -1252,9 +1338,7 @@ export function NotePreview({
+               target={String(props["data-embed-target"] ?? "")}
+               heading={String(props["data-embed-heading"] ?? "")}
+               currentPath={currentPath}
+-              embed={
+-                embed ?? { depth: 0, maxDepth: EMBED_MAX_DEPTH, onOpenNote }
+-              }
++              embed={embedOptions}
+               resolveNotePath={resolveNotePath}
+               resolveAssetUrl={resolveAssetUrl}
+             />
+@@ -1283,7 +1367,7 @@ export function NotePreview({
+       resolveNotePath,
+       resolveAssetUrl,
+       onCreateNote,
+-      embed,
++      embedOptions,
+     ],
+   );
+ 
+diff --git a/src/components/notes/decorations.ts b/src/components/notes/decorations.ts
+index 960cfe4..bc9a989 100644
+--- a/src/components/notes/decorations.ts
++++ b/src/components/notes/decorations.ts
+@@ -184,51 +184,30 @@ type EmbedText = Span & {
+ };
+ 
+ /**
+- * `![[target#heading]]` alone in a top-level paragraph — the embed block
+- * shape the widget renders. List items, blockquote lines and inline embeds
+- * stay raw source in the editor.
++ * `![[target#heading]]` alone on its line — the embed block shape the widget
++ * renders. Inline embeds (any other content on the line) stay raw source.
+  */
+ const EMBED_LINE = /^!\[\[([^\n[\]]{1,512})\]\]$/;
+ 
+ type RemarkFacts = {
+   protectedSpans: Span[];
+-  /** Standalone `![[...]]` paragraphs: the embed block widget lines. */
++  /** Standalone `![[...]]` lines: the embed block widget lines. */
+   embeds: EmbedText[];
+ };
+ 
+ /**
+  * One remark parse, two derivations — link-exclusion spans and embed block
+  * lines both come from the SAME tree (the parser is the authority; nothing
+- * re-scans the raw text independently). A text node whose raw slice differs
+- * from its parsed value had escapes consumed (`\![[...]]`), which is literal
+- * source by the author's explicit ask.
++ * re-scans the raw text independently). A line qualifies as an embed block
++ * when its whole trimmed text is one `![[...]]` and the embed sits inside
++ * parser-approved text — the tree's `text` nodes outside every protected
++ * span, so code, HTML and link labels stay literal, and an escape
++ * (`\![[...]]`) never matches the raw line. `typed` keeps the inner text
++ * EXACTLY as typed; only the resolver input is normalized.
+  */
+ function remarkFacts(text: string): RemarkFacts {
+   const protectedSpans: Span[] = [];
+-  const embeds: EmbedText[] = [];
+-  const root = mdProcessor.parse(text) as unknown as MdNode;
+-  for (const child of root.children ?? []) {
+-    if (child.type !== "paragraph" || child.children?.length !== 1) continue;
+-    const only = child.children[0];
+-    if (only.type !== "text" || typeof only.value !== "string") continue;
+-    const start = only.position?.start?.offset;
+-    const end = only.position?.end?.offset;
+-    if (typeof start !== "number" || typeof end !== "number") continue;
+-    if (text.slice(start, end) !== only.value) continue;
+-    const match = EMBED_LINE.exec(only.value.trim());
+-    if (!match) continue;
+-    const inner = match[1];
+-    const hash = inner.indexOf("#");
+-    const target = (hash === -1 ? inner : inner.slice(0, hash)).trim();
+-    const heading = hash === -1 ? "" : inner.slice(hash + 1).trim();
+-    embeds.push({
+-      from: start,
+-      to: end,
+-      typed: inner.trim(),
+-      target,
+-      heading,
+-    });
+-  }
++  const textSpans: Span[] = [];
+   const walk = (node: MdNode): void => {
+     const start = node.position?.start?.offset;
+     const end = node.position?.end?.offset;
+@@ -238,9 +217,42 @@ function remarkFacts(text: string): RemarkFacts {
+       }
+       return;
+     }
++    if (
++      node.type === "text" &&
++      typeof start === "number" &&
++      typeof end === "number" &&
++      end > start
++    ) {
++      textSpans.push({ from: start, to: end });
++    }
+     for (const child of node.children ?? []) walk(child);
+   };
+-  walk(root);
++  walk(mdProcessor.parse(text) as unknown as MdNode);
++
++  const embeds: EmbedText[] = [];
++  let lineStart = 0;
++  for (const lineText of text.split("\n")) {
++    const trimmed = lineText.trim();
++    const match = EMBED_LINE.exec(trimmed);
++    const from = lineStart + (lineText.length - lineText.trimStart().length);
++    lineStart += lineText.length + 1;
++    if (!match) continue;
++    const to = from + trimmed.length;
++    if (!textSpans.some((span) => from >= span.from && to <= span.to)) {
++      continue;
++    }
++    const inner = match[1];
++    const hash = inner.indexOf("#");
++    const target = (hash === -1 ? inner : inner.slice(0, hash)).trim();
++    const heading = hash === -1 ? "" : inner.slice(hash + 1).trim();
++    embeds.push({
++      from,
++      to,
++      typed: inner,
++      target,
++      heading,
++    });
++  }
+   return { protectedSpans, embeds };
+ }
+ 
+diff --git a/tests/note-embeds.test.tsx b/tests/note-embeds.test.tsx
+index fd575a7..2e2175e 100644
+--- a/tests/note-embeds.test.tsx
++++ b/tests/note-embeds.test.tsx
+@@ -51,12 +51,23 @@ const settings: WorkspaceLinkSettings = {
+   detail: "fixed test fixture",
+ };
+ 
+-const NOTES = ["A.md", "B.md", "C.md", "D.md", "F.md", "H.md"];
++const NOTES = [
++  "A.md",
++  "B.md",
++  "C.md",
++  "D.md",
++  "F.md",
++  "H.md",
++  "S.md",
++  "T.md",
++];
+ 
+ /**
+  * Brief fixture: A embeds B, B embeds A (cycle), C embeds itself and an
+  * unknown target. F exercises `![[note#heading]]`, a missing heading and the
+  * deferred block-ID shape; D exercises depth overflow from a depth-2 root.
++ * S/T exercise heading sections: `# Secret` lives INSIDE a fenced code block
++ * (never a section) and `Title` is a setext heading (must resolve).
+  */
+ const FILES: Record<string, string> = {
+   "A.md": "A intro\n\n![[B]]\n",
+@@ -66,6 +77,8 @@ const FILES: Record<string, string> = {
+   "F.md": "F intro\n\n![[H#Beta]]\n\n![[H#Missing]]\n\n![[H^blk]]\n",
+   "H.md":
+     "# Alpha\n\nAlpha body\n\n# Beta\n\nBeta body\n\n## Beta sub\n\nBeta sub body\n",
++  "S.md": "```\n# Secret\n```\n\nTitle\n=====\n\nSetext body\n",
++  "T.md": "T intro\n\n![[S#Secret]]\n\n![[S#Title]]\n",
+ };
+ 
+ const resolveNotePath = (target: string, context: { currentPath?: string }) =>
+@@ -252,4 +265,127 @@ describe("note embeds (![[...]])", () => {
+       parent.remove();
+     }
+   });
++
++  test("production callers (no embed prop) get embeds with root defaults", async () => {
++    // The exact shape XWorkspace's preview renders: content, currentPath,
++    // onOpenNote, resolveNotePath — no embed prop.
++    const onOpenNote = vi.fn();
++    render(
++      <NotePreview
++        content={"A intro\n\n![[B]]\n"}
++        currentPath="A.md"
++        onOpenNote={onOpenNote}
++        resolveNotePath={resolveNotePath}
++      />,
++    );
++    const card = await screen.findByTestId("note-embed");
++    expect(card.getAttribute("data-embed-path")).toBe("B.md");
++    expect(card.getAttribute("data-embed-depth")).toBe("1");
++    await waitFor(() => {
++      expect(card.textContent).toContain("B intro");
++    });
++    fireEvent.click(within(card).getByTestId("embed-source"));
++    expect(onOpenNote).toHaveBeenCalledWith("B.md");
++  });
++
++  test("heading sections derive from the remark tree: fenced code is not a heading, setext resolves", async () => {
++    renderNote("T.md");
++
++    // `# Secret` lives inside a fenced code block: never a section — chip.
++    await waitFor(() => {
++      expect(chipTexts()).toContain("embed: S#Secret");
++    });
++    // The setext `Title\n=====` heading resolves to its section.
++    const card = await screen.findByTestId("note-embed");
++    expect(card.getAttribute("data-embed-target")).toBe("S#Title");
++    await waitFor(() => {
++      expect(card.textContent).toContain("Setext body");
++    });
++    expect(card.textContent).not.toContain("Secret");
++    expect(within(card).getByTestId("embed-source").textContent).toBe(
++      "S.md · open",
++    );
++  });
++
++  test("inert chips display the inner text exactly as typed", async () => {
++    render(
++      <NotePreview
++        content={"![[  Nope  ]]"}
++        currentPath="A.md"
++        onOpenNote={() => {}}
++        resolveNotePath={resolveNotePath}
++        embed={{ depth: 0, maxDepth: 2, onOpenNote: () => {} }}
++      />,
++    );
++    const chip = await screen.findByTestId("embed-chip");
++    expect(chip.textContent).toBe(`embed: ${"  Nope  "}`);
++    expect(chip.getAttribute("data-embed-target")).toBe("  Nope  ");
++  });
++
++  test("embed cards lift out of paragraphs: valid nesting, no React warnings", async () => {
++    const consoleError = vi
++      .spyOn(console, "error")
++      .mockImplementation(() => {});
++    try {
++      const { container } = render(
++        <NotePreview
++          content={"see ![[B]] here"}
++          currentPath="A.md"
++          onOpenNote={() => {}}
++          resolveNotePath={resolveNotePath}
++          embed={{ depth: 0, maxDepth: 2, onOpenNote: () => {} }}
++        />,
++      );
++      await screen.findByTestId("note-embed");
++      // The card is a sibling of the split paragraphs, never inside one.
++      expect(container.querySelector("p .note-preview__embed")).toBeNull();
++      expect(container.textContent).toContain("see");
++      expect(container.textContent).toContain("here");
++      const warnings = consoleError.mock.calls.flat().map(String);
++      expect(
++        warnings.filter((w) =>
++          /cannot be a descendant|In HTML|validateDOMNesting/i.test(w),
++        ),
++      ).toEqual([]);
++    } finally {
++      consoleError.mockRestore();
++    }
++  });
++
++  test("CM embed block widget renders for an embed line inside a paragraph", async () => {
++    const source = "intro\n![[B]]\noutro\n";
++    const onOpenNote = vi.fn();
++    const parent = document.createElement("div");
++    document.body.appendChild(parent);
++    let view!: EditorView;
++    await act(async () => {
++      view = new EditorView({
++        state: EditorState.create({
++          doc: source,
++          extensions: [
++            noteDecorations,
++            noteDecorationContext.of({
++              linkSettings: settings,
++              notes: NOTES,
++              currentPath: "A.md",
++              onOpenNote,
++            }),
++          ],
++        }),
++        parent,
++      });
++    });
++    try {
++      const widget = await screen.findByTestId("note-embed");
++      expect(view.contentDOM.contains(widget)).toBe(true);
++      await waitFor(() => {
++        expect(widget.textContent).toContain("B intro");
++      });
++      // Substrate rule: the raw text is untouched underneath.
++      expect(view.state.doc.toString()).toBe(source);
++    } finally {
++      view.destroy();
++      parent.remove();
++    }
++  });
+ });

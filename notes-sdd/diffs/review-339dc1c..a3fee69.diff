@@ -1,0 +1,577 @@
+diff --git a/server/links.ts b/server/links.ts
+index 819d817..d90a879 100644
+--- a/server/links.ts
++++ b/server/links.ts
+@@ -509,7 +509,10 @@ function collectDefinitions(root: MdNode): Map<string, string> {
+       node.identifier &&
+       typeof node.url === "string"
+     ) {
+-      defs.set(normalizeIdentifier(node.identifier), node.url);
++      // CommonMark: the first matching definition takes precedence — the
++      // reader renders the first href and ignores later duplicates.
++      const key = normalizeIdentifier(node.identifier);
++      if (!defs.has(key)) defs.set(key, node.url);
+     }
+     for (const child of node.children ?? []) walk(child);
+   };
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 1629c95..95e1939 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -2760,6 +2760,8 @@ export function XWorkspace({
+           <>
+             {!historyOpen && (
+               <PageIdentity
++                key={note.path}
++                noteKey={note.path}
+                 value={draft}
+                 onChange={(next) => {
+                   setDraft(next);
+diff --git a/src/components/notes/PageIdentity.tsx b/src/components/notes/PageIdentity.tsx
+index b4f3bbc..ce7a02a 100644
+--- a/src/components/notes/PageIdentity.tsx
++++ b/src/components/notes/PageIdentity.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from "react";
++import { useLayoutEffect, useState } from "react";
+ import { parseIdentity, updateIdentity } from "./pageIdentity";
+ 
+ /**
+@@ -64,7 +64,7 @@ const CSS = `
+   position: absolute; top: 100%; left: 0; z-index: 20;
+   background: var(--raised); border: 1px solid var(--border); border-radius: 10px;
+   padding: 8px; display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px;
+-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); max-width: 280px;
++  max-width: 280px;
+ }
+ .page-identity-picker button {
+   font-size: 18px; line-height: 1; padding: 6px; border-radius: 6px;
+@@ -96,6 +96,7 @@ export default function PageIdentity({
+   value,
+   onChange,
+   resolveCover,
++  noteKey,
+   disabled = false,
+ }: {
+   /** Full note content (draft included); identity is read from its frontmatter. */
+@@ -104,12 +105,22 @@ export default function PageIdentity({
+   onChange: (next: string) => void;
+   /** Turn a vault-relative cover path into a display URL, or null if unknown. */
+   resolveCover?: (source: string) => string | null;
++  /** Stable note identity; transient edit state resets when it changes. */
++  noteKey?: string;
+   disabled?: boolean;
+ }) {
+   const identity = parseIdentity(value);
+   const [pickerOpen, setPickerOpen] = useState(false);
+   const [coverFormOpen, setCoverFormOpen] = useState(false);
+   const [coverDraft, setCoverDraft] = useState("");
++  // A note switch must never carry a pending cover edit (or picker) into the
++  // new note, where submission would write it through the new value/onChange.
++  // Layout timing closes the window before paint.
++  useLayoutEffect(() => {
++    setPickerOpen(false);
++    setCoverFormOpen(false);
++    setCoverDraft("");
++  }, [noteKey]);
+ 
+   const cover = identity.cover;
+   const coverSrc = cover
+diff --git a/src/components/notes/decorations.ts b/src/components/notes/decorations.ts
+index 5b9ea39..0df2ecd 100644
+--- a/src/components/notes/decorations.ts
++++ b/src/components/notes/decorations.ts
+@@ -160,8 +160,18 @@ function matchParen(text: string, open: number): number {
+  * while the preview's micromark parser treats the whole construct as one link
+  * whose label is literal text. This scan mirrors the preview's recognition so
+  * link labels are never wikilink-decorated.
++ *
++ * Shape alone is not enough — a balanced `[label][ref]` or `[label](…)` is
++ * only a link when micromark would accept it: a reference must be defined
++ * (`defined` holds normalized labels from the parser's `LinkReference` nodes)
++ * and an inline destination must be a valid CommonMark destination + title.
++ * `[[Alpha]][[Beta]]`, `[x][missing]` and `[x](not a valid destination)` are
++ * ordinary text to the preview and must stay wikilink-decorated here too.
+  */
+-function findMarkdownLinks(text: string): Span[] {
++function findMarkdownLinks(
++  text: string,
++  defined: ReadonlySet<string>,
++): Span[] {
+   const spans: Span[] = [];
+   let i = 0;
+   while (i < text.length) {
+@@ -174,8 +184,23 @@ function findMarkdownLinks(text: string): Span[] {
+     const labelEnd = matchBracket(text, open);
+     if (labelEnd === -1) break;
+     let end = -1;
+-    if (text[labelEnd] === "(") end = matchParen(text, labelEnd);
+-    else if (text[labelEnd] === "[") end = matchBracket(text, labelEnd);
++    if (text[labelEnd] === "(") {
++      end = matchParen(text, labelEnd);
++      if (end !== -1 && !isValidLinkTail(text.slice(labelEnd + 1, end - 1))) {
++        end = -1;
++      }
++    } else if (text[labelEnd] === "[") {
++      end = matchBracket(text, labelEnd);
++      if (end !== -1) {
++        // Full reference `[label][ref]`; a collapsed `[label][]` refers to
++        // its own label. The reference must actually be defined.
++        const ref =
++          labelEnd + 1 === end - 1
++            ? text.slice(open + 1, labelEnd - 1)
++            : text.slice(labelEnd + 1, end - 1);
++        if (!defined.has(normalizeLinkLabel(ref))) end = -1;
++      }
++    }
+     if (end !== -1) {
+       spans.push({ from: open, to: end });
+       i = end;
+@@ -186,6 +211,95 @@ function findMarkdownLinks(text: string): Span[] {
+   return spans;
+ }
+ 
++/** CommonMark link-label matching: trim, collapse whitespace, case-fold. */
++function normalizeLinkLabel(label: string): string {
++  return label.trim().replace(/\s+/g, " ").toLowerCase();
++}
++
++function isLinkWhitespace(c: string): boolean {
++  return c === " " || c === "\t" || c === "\n" || c === "\r";
++}
++
++/**
++ * CommonMark inline-link tail validation: the text between `(` and `)` must
++ * be a destination (angle-bracketed or bare, no ASCII control/space, balanced
++ * parens) plus an optional whitespace-separated title, then nothing else.
++ */
++function isValidLinkTail(inner: string): boolean {
++  let i = 0;
++  while (i < inner.length && isLinkWhitespace(inner[i])) i += 1;
++  if (i >= inner.length) return false;
++  if (inner[i] === "<") {
++    i += 1;
++    let closed = false;
++    while (i < inner.length) {
++      const c = inner[i];
++      if (c === "\n") return false;
++      if (c === "\\") {
++        i += 2;
++        continue;
++      }
++      if (c === ">") {
++        closed = true;
++        i += 1;
++        break;
++      }
++      if (c === "<") return false;
++      i += 1;
++    }
++    if (!closed) return false;
++  } else {
++    const start = i;
++    let depth = 0;
++    while (i < inner.length) {
++      const c = inner[i];
++      if (c === "\\") {
++        i += 2;
++        continue;
++      }
++      if (isLinkWhitespace(c) || c.charCodeAt(0) < 0x20 || c === "\u007f") {
++        break;
++      }
++      if (c === "(") depth += 1;
++      else if (c === ")") {
++        if (depth === 0) break;
++        depth -= 1;
++      }
++      i += 1;
++    }
++    if (i === start || depth !== 0) return false;
++  }
++  const wsStart = i;
++  while (i < inner.length && isLinkWhitespace(inner[i])) i += 1;
++  const hadWhitespace = i > wsStart;
++  if (i < inner.length) {
++    const quote = inner[i];
++    if (!hadWhitespace || (quote !== '"' && quote !== "'" && quote !== "(")) {
++      return false;
++    }
++    const close = quote === "(" ? ")" : quote;
++    i += 1;
++    let closed = false;
++    while (i < inner.length) {
++      const c = inner[i];
++      if (c === "\\") {
++        i += 2;
++        continue;
++      }
++      if (c === close) {
++        closed = true;
++        i += 1;
++        break;
++      }
++      if (c === "\n" && inner[i + 1] === "\n") return false;
++      i += 1;
++    }
++    if (!closed) return false;
++  }
++  while (i < inner.length && isLinkWhitespace(inner[i])) i += 1;
++  return i === inner.length;
++}
++
+ /**
+  * Scan raw text for `[[target#heading|alias]]` spans. Code, HTML and URL
+  * spans are excluded so fenced/inline code and link URLs stay literal.
+@@ -285,12 +399,21 @@ export function buildDecorations(
+   // `walkTree` passes `insideLink`), so `[see [[Alpha]]](url)` keeps its
+   // label literal. Bare `[text]` shortcut nodes have no URL/Ref child — that
+   // includes the artifact lezer builds inside `[[wikilinks]]`, which must
+-  // stay scannable.
++  // stay scannable. Reference definitions are collected here too, so
++  // `[label][ref]` shapes are only links when the reference is defined.
+   const excluded: Span[] = [];
++  const definedLabels = new Set<string>();
+   tree.iterate({
+     enter(node) {
+       if (LITERAL_NODES.has(node.name) || node.name === "URL") {
+         excluded.push({ from: node.from, to: node.to });
++      } else if (node.name === "LinkReference") {
++        const label = node.node.getChild("LinkLabel");
++        if (label) {
++          definedLabels.add(
++            normalizeLinkLabel(text.slice(label.from + 1, label.to - 1)),
++          );
++        }
+       } else if (node.name === "Image") {
+         excluded.push({ from: node.from, to: node.to });
+       } else if (node.name === "Link") {
+@@ -304,9 +427,9 @@ export function buildDecorations(
+ 
+   const wikilinks = findWikiLinks(text, [
+     ...excluded,
+-    // Existing Markdown links (bracket-balanced labels) — the preview keeps
+-    // their labels literal.
+-    ...findMarkdownLinks(text),
++    // Existing Markdown links (bracket-balanced labels, validated the way
++    // micromark validates them) — the preview keeps their labels literal.
++    ...findMarkdownLinks(text, definedLabels),
+   ]);
+   const insideWikilink = (span: Span): boolean =>
+     wikilinks.some((w) => span.from >= w.from && span.to <= w.to);
+diff --git a/src/components/notes/pageIdentity.ts b/src/components/notes/pageIdentity.ts
+index 62553b4..2921e24 100644
+--- a/src/components/notes/pageIdentity.ts
++++ b/src/components/notes/pageIdentity.ts
+@@ -79,18 +79,35 @@ function closingLineStart(content: string, end: number): number {
+   return pos;
+ }
+ 
+-/** Value of one flat key inside the frontmatter range, quotes stripped. */
++/** Value of one top-level flat key inside the frontmatter, quotes decoded. */
+ function readKey(block: string, key: string): string | undefined {
+-  const match = block.match(
+-    new RegExp("^[ \\t]*" + key + "[ \\t]*:[ \\t]*(.*)$", "m"),
+-  );
++  // Top-level keys only: an indented `icon:` under e.g. `metadata:` is
++  // nested data belonging to another tool and is never page identity.
++  const match = block.match(new RegExp("^" + key + "[ \\t]*:[ \\t]*(.*)$", "m"));
+   if (!match) return undefined;
+-  let value = match[1].trim();
+-  const quoted = /^(['"])(.*)\1$/.exec(value);
+-  if (quoted) value = quoted[2];
++  const value = decodeScalar(match[1]);
+   return value === "" ? undefined : value;
+ }
+ 
++/**
++ * Decode a supported quoted scalar symmetrically with `formatValue`:
++ * YAML double-quoted (JSON-compatible escapes) and single-quoted (`''`).
++ */
++function decodeScalar(raw: string): string {
++  const value = raw.trim();
++  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
++    try {
++      return JSON.parse(value) as string;
++    } catch {
++      return value.slice(1, -1);
++    }
++  }
++  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
++    return value.slice(1, -1).replace(/''/g, "'");
++  }
++  return value;
++}
++
+ export function parseIdentity(content: string): NoteIdentity {
+   const end = frontmatterEnd(content);
+   if (end === null) return { bodyStart: 0 };
+@@ -117,12 +134,24 @@ function normalizeValue(
+   return trimmed === "" ? null : trimmed;
+ }
+ 
+-/** Quote a value only when a plain scalar would be ambiguous or truncated. */
++/**
++ * Quote a value whenever a plain YAML scalar would be ambiguous, invalid or
++ * truncated: indicators at the start (`[cover].png` would parse as a flow
++ * sequence), a colon followed by whitespace (`notes: draft` splits into a
++ * nested pair) or ending the value (`https://example.com/a:` looks like a
++ * key), whitespace before `#` (comment), edge whitespace, or bare scalars
++ * that YAML would type as something other than a string. JSON.stringify
++ * produces a YAML-compatible double-quoted scalar that `decodeScalar`
++ * round-trips.
++ */
+ function formatValue(value: string): string {
+-  if (/^\s|\s$|: | #|^[&*!?|>%@`'"-]/.test(value)) {
+-    return JSON.stringify(value);
+-  }
+-  return value;
++  const risky =
++    /^\s|\s$/.test(value) ||
++    /^[-?:,[\]{}#&*!|>'"%@`]/.test(value) ||
++    /:\s|:\s*$|\s#/.test(value) ||
++    /^(true|false|null|yes|no|on|off|~)$/i.test(value) ||
++    /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(value);
++  return risky ? JSON.stringify(value) : value;
+ }
+ 
+ function documentNewline(content: string): string {
+@@ -162,9 +191,8 @@ function applyKey(content: string, key: string, value: string | null): string {
+   }
+   const start = bomLength(content);
+   const block = content.slice(start, end);
+-  const line = new RegExp("^[ \\t]*" + key + "[ \\t]*:[ \\t]*.*$", "m").exec(
+-    block,
+-  );
++  // Top-level keys only: never touch an indented nested `icon:`/`cover:`.
++  const line = new RegExp("^" + key + "[ \\t]*:[ \\t]*.*$", "m").exec(block);
+   if (line) {
+     const lineStart = start + line.index;
+     const stop = lineEnd(content, lineStart);
+diff --git a/tests/backlinks-api.test.ts b/tests/backlinks-api.test.ts
+index 765f710..5b0f5de 100644
+--- a/tests/backlinks-api.test.ts
++++ b/tests/backlinks-api.test.ts
+@@ -299,6 +299,27 @@ test("resolves heading destinations, anchors and qualified suffixes per the read
+   });
+ });
+ 
++test("the first of duplicate reference definitions wins, like the reader", () => {
++  const files = [
++    { path: "Beta.md", content: "# Beta\n" },
++    { path: "Gamma.md", content: "# Gamma\n" },
++    {
++      path: "Note.md",
++      content: "See [label][b].\n\n[b]: Beta.md\n[b]: Gamma.md\n",
++    },
++  ];
++  const index = buildBacklinkIndex(files, SHORT);
++  // CommonMark: the first matching definition takes precedence, so the
++  // rendered link lands on Beta.md and Gamma.md gets no hit.
++  expect(index.get("Beta.md")?.linked).toEqual([
++    { source: "Note.md", line: 1, context: "See [label][b]." },
++  ]);
++  expect(index.get("Gamma.md")?.linked).toEqual([]);
++  // Definition lines are link machinery, never plain-text mentions.
++  expect(index.get("Beta.md")?.unlinked).toEqual([]);
++  expect(index.get("Gamma.md")?.unlinked).toEqual([]);
++});
++
+ test("note: destinations are exact paths, not format-dependent targets", () => {
+   const files = [
+     { path: "Beta.md", content: "# Beta\n" },
+diff --git a/tests/note-decorations.test.ts b/tests/note-decorations.test.ts
+index 7f03788..c28ed96 100644
+--- a/tests/note-decorations.test.ts
++++ b/tests/note-decorations.test.ts
+@@ -342,3 +342,73 @@ describe("wikilinks inside existing Markdown links stay literal (preview parity)
+     ).toBe(false);
+   });
+ });
++
++describe("link shapes are excluded only when the preview sees a link", () => {
++  function decoratedWikilinks(
++    content: string,
++  ): { text: string; path: string | null }[] {
++    const d = Text.of(content.split("\n"));
++    const marks = listDecorations(
++      buildDecorations(d, settings, { notes, currentPath }),
++    );
++    return marks
++      .filter((m) => m.classes.some((c) => c.includes("wikilink")))
++      .map((m) => ({
++        text: d.sliceString(m.from, m.to),
++        path: m.attributes?.["data-wikilink-path"] ?? null,
++      }));
++  }
++
++  function previewWikiPaths(content: string): (string | null)[] {
++    const { container, unmount } = render(
++      createElement(NotePreview, {
++        content,
++        currentPath,
++        onOpenNote: () => {},
++        resolveNotePath: (target, ctx) =>
++          resolveObsidianNotePath(target, notes, ctx.currentPath, settings),
++      }),
++    );
++    const paths = Array.from(
++      container.querySelectorAll("[data-wikilink-path]"),
++    ).map((el) => el.getAttribute("data-wikilink-path"));
++    unmount();
++    return paths;
++  }
++
++  test("adjacent wikilinks [[Alpha]][[Beta]] both decorate", () => {
++    const fixture = "[[Alpha]][[Beta]]";
++    expect(decoratedWikilinks(fixture)).toEqual([
++      { text: "[[Alpha]]", path: "Alpha.md" },
++      { text: "[[Beta]]", path: "Beta.md" },
++    ]);
++    expect(previewWikiPaths(fixture)).toEqual(["Alpha.md", "Beta.md"]);
++  });
++
++  test("a wikilink in a label with an UNDEFINED reference decorates", () => {
++    const fixture = "[see [[Alpha]]][missing]";
++    expect(decoratedWikilinks(fixture)).toEqual([
++      { text: "[[Alpha]]", path: "Alpha.md" },
++    ]);
++    expect(previewWikiPaths(fixture)).toEqual(["Alpha.md"]);
++  });
++
++  test("a wikilink in a label with an INVALID inline destination decorates", () => {
++    const fixture = "[see [[Alpha]]](not a valid destination)";
++    expect(decoratedWikilinks(fixture)).toEqual([
++      { text: "[[Alpha]]", path: "Alpha.md" },
++    ]);
++    expect(previewWikiPaths(fixture)).toEqual(["Alpha.md"]);
++  });
++
++  test("a DEFINED reference keeps its label literal in the decorations", () => {
++    // CommonMark: a defined reference is a real link, so its label is source
++    // syntax and never a wikilink. (Preview divergence documented in the
++    // round-2 report: `NotePreview.tsx` `walkTree` gates on `type === "link"`
++    // only, so micromark `linkReference` labels are still wikilink-transformed
++    // there — nested-anchor output in a read-only file. The three fixtures
++    // above pin the reviewed preview parity exactly.)
++    const fixture = "[ref]: https://example.com\n\n[see [[Alpha]]][ref]";
++    expect(decoratedWikilinks(fixture)).toEqual([]);
++  });
++});
+diff --git a/tests/note-page-identity.test.tsx b/tests/note-page-identity.test.tsx
+index d2ca261..3eca236 100644
+--- a/tests/note-page-identity.test.tsx
++++ b/tests/note-page-identity.test.tsx
+@@ -3,6 +3,7 @@ import React from "react";
+ import { afterEach, describe, expect, test, vi } from "vitest";
+ import { cleanup, render, screen } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
++import { parse as parseYaml } from "yaml";
+ import {
+   parseIdentity,
+   updateIdentity,
+@@ -117,3 +118,104 @@ describe("PageIdentity", () => {
+     expect(img.getAttribute("src")).toBe("https://example.com/c.png");
+   });
+ });
++
++describe("frontmatter safety", () => {
++  test("nested metadata keys are never read as page identity", () => {
++    const doc =
++      "---\nmetadata:\n  icon: private\n  cover: secret.png\nicon: 📚\n---\nBody\n";
++    const identity = parseIdentity(doc);
++    expect(identity.icon).toBe("📚");
++    expect(identity.cover).toBeUndefined();
++  });
++
++  test("updateIdentity leaves nested keys byte-identical", () => {
++    const doc = "---\r\nmetadata:\r\n  icon: private\r\n---\r\nBody\r\n";
++    expect(updateIdentity(doc, { icon: "📚" })).toBe(
++      "---\r\nmetadata:\r\n  icon: private\r\nicon: 📚\r\n---\r\nBody\r\n",
++    );
++    // No top-level key to remove: the nested line must survive untouched.
++    expect(updateIdentity(doc, { icon: null })).toBe(doc);
++  });
++
++  test("a YAML-sensitive cover path is quoted and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "[cover].png" });
++    expect(out).toBe('---\ncover: "[cover].png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("[cover].png");
++  });
++
++  test("quotes and hash signs round-trip through the quoted scalar", () => {
++    const out = updateIdentity("Body\n", { cover: 'covers/a # "b".png' });
++    expect(out).toBe('---\ncover: "covers/a # \\"b\\".png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe('covers/a # "b".png');
++  });
++
++  test("single-quoted scalars decode on read", () => {
++    const doc = "---\ncover: 'a''s.png'\n---\nBody\n";
++    expect(parseIdentity(doc).cover).toBe("a's.png");
++  });
++
++  test("a trailing colon is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", {
++      cover: "https://example.com/a:",
++    });
++    expect(out).toBe('---\ncover: "https://example.com/a:"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("https://example.com/a:");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("https://example.com/a:");
++  });
++
++  test("a colon followed by a tab is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "a:\tb.png" });
++    expect(out).toBe('---\ncover: "a:\\tb.png"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("a:\tb.png");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("a:\tb.png");
++  });
++
++  test("a colon-space value is quoted, YAML-valid and round-trips", () => {
++    const out = updateIdentity("Body\n", { cover: "notes: draft" });
++    expect(out).toBe('---\ncover: "notes: draft"\n---\nBody\n');
++    expect(parseIdentity(out).cover).toBe("notes: draft");
++    const bodyStart = parseIdentity(out).bodyStart;
++    const parsed = parseYaml(out.slice(4, bodyStart - 4)) as Record<
++      string,
++      unknown
++    >;
++    expect(parsed.cover).toBe("notes: draft");
++  });
++});
++
++describe("PageIdentity note switching", () => {
++  test("switching notes clears pending cover form state", async () => {
++    const onChangeA = vi.fn();
++    const onChangeB = vi.fn();
++    const { rerender } = render(
++      <PageIdentity noteKey="note-a" value={"A body\n"} onChange={onChangeA} />,
++    );
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("button", { name: /add cover/i }));
++    await user.type(
++      screen.getByLabelText(/cover path or url/i),
++      "from-a.png",
++    );
++    rerender(
++      <PageIdentity
++        noteKey="note-b"
++        value={"---\nicon: 📚\n---\nB body\n"}
++        onChange={onChangeB}
++      />,
++    );
++    // The pending form from note A is gone, so it can never submit into note B.
++    expect(screen.queryByLabelText(/cover path or url/i)).toBeNull();
++    expect(onChangeA).not.toHaveBeenCalled();
++    expect(onChangeB).not.toHaveBeenCalled();
++  });
++});

@@ -1,0 +1,927 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index e5a0c0a..c8f0744 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,7 +1,7 @@
+ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+ import { MotionConfig } from "motion/react";
+-import type { AuthStatus, Task } from "../shared/types";
+-import { api, isDemo } from "./api";
++import type { AuthStatus, Note, Task } from "../shared/types";
++import { api, ApiError, isDemo } from "./api";
+ import { DraftStore } from "./drafts";
+ import { Sidebar, type Surface } from "./components/Sidebar";
+ import { XWorkspace } from "./components/XWorkspace";
+@@ -21,9 +21,16 @@ import { ConfirmDialog } from "./components/ui/confirm-dialog";
+ import { SurfaceTransition } from "./components/ui/surface-transition";
+ import { WorkspaceMenu } from "./components/ui/workspace-menu";
+ import { UtilityDialog } from "./components/ui/utility-dialog";
++import {
++  CommandPalette,
++  installPaletteShortcuts,
++  type PaletteItem,
++  type PaletteMode,
++} from "./components/CommandPalette";
+ import {
+   normalizeLocation,
+   readLocation,
++  registerShellCommand,
+   useShellUtilities,
+   writeLocation,
+   type ShellUtility,
+@@ -83,6 +90,38 @@ function sameLocation(a: WorkspaceLocation, b: WorkspaceLocation): boolean {
+   );
+ }
+ 
++/** Palette "New note": create a fresh untitled note (never overwrite). */
++async function createUntitledNote(): Promise<Note> {
++  for (let n = 1; n <= 50; n++) {
++    const path = n === 1 ? "Untitled.md" : `Untitled-${n}.md`;
++    try {
++      return await api.create(path);
++    } catch (error) {
++      // create refuses to overwrite, so only a name conflict retries.
++      if (!(error instanceof ApiError) || error.status !== 409) throw error;
++    }
++  }
++  throw new Error("Could not create an untitled note.");
++}
++
++/**
++ * Palette "Toggle preview": the Notes toolbar's Edit/Preview segmented
++ * control is the stable note-mode contract (tests already drive it by role
++ * and name), so the command activates it in place. No-op when no note is
++ * open.
++ */
++function toggleNotesPreview(): void {
++  const group = document.querySelector('[role="group"][aria-label="Note mode"]');
++  if (!group) return;
++  const buttons = Array.from(group.querySelectorAll("button"));
++  const preview = buttons.find(
++    (button) => button.textContent?.trim() === "Preview",
++  );
++  const edit = buttons.find((button) => button.textContent?.trim() === "Edit");
++  if (!preview || !edit) return;
++  (preview.getAttribute("aria-pressed") === "true" ? edit : preview).click();
++}
++
+ export default function App() {
+   const [location, setLocation] = useState<WorkspaceLocation>(currentLocation),
+     [notesMounted, setNotesMounted] = useState(
+@@ -117,7 +156,8 @@ export default function App() {
+     [noteReveal, setNoteReveal] = useState<string | null>(null),
+     [pendingReveal, setPendingReveal] = useState<string | null>(null),
+     [confirmRestoreFocus, setConfirmRestoreFocus] = useState(true),
+-    [shellError, setShellError] = useState("");
++    [shellError, setShellError] = useState(""),
++    [palette, setPalette] = useState<PaletteMode | null>(null);
+   const surface = location.surface;
+   const utilities = useShellUtilities();
+   const locationRef = useRef(location);
+@@ -197,6 +237,12 @@ export default function App() {
+   const browseRepositoryRef = useRef<
+     ((destination: RepositoryDestination) => void) | null
+   >(null);
++  // Palette commands read the latest navigation through refs so their
++  // registration stays stable across renders.
++  const openNoteRef = useRef(openNote);
++  openNoteRef.current = openNote;
++  const canMountRef = useRef(canMount);
++  canMountRef.current = canMount;
+   browseRepositoryRef.current = (destination: RepositoryDestination) => {
+     const target = normalizeLocation({
+       surface: "Notes",
+@@ -227,6 +273,49 @@ export default function App() {
+       }),
+     [],
+   );
++  // The palette consumes commands registered in the navigation.ts command
++  // slot. The Notes actions route through the same openNote request state the
++  // Today/Projects deep links use; unmount removes every registration.
++  useEffect(() => {
++    const commands = [
++      registerShellCommand({
++        id: "notes.open-daily",
++        title: "Open daily note",
++        hint: "Notes",
++        run: async () => {
++          const note = await api.daily();
++          openNoteRef.current(note.path);
++        },
++      }),
++      registerShellCommand({
++        id: "notes.new",
++        title: "New note",
++        hint: "Notes",
++        run: async () => {
++          const note = await createUntitledNote();
++          openNoteRef.current(note.path);
++        },
++      }),
++      registerShellCommand({
++        id: "notes.toggle-preview",
++        title: "Toggle preview",
++        hint: "Notes",
++        run: () => toggleNotesPreview(),
++      }),
++    ];
++    return () => {
++      for (const unregister of commands) unregister();
++    };
++  }, []);
++  // App-wide palette shortcuts: Ctrl/Cmd+K opens commands, Ctrl/Cmd+O opens
++  // the note quick switcher. They never fire under the login gate.
++  useEffect(
++    () =>
++      installPaletteShortcuts((next) => {
++        if (canMountRef.current) setPalette(next);
++      }),
++    [],
++  );
+   useEffect(() => {
+     const expired = () => {
+       setPendingLocation(null);
+@@ -489,6 +578,18 @@ export default function App() {
+     void signOut();
+   }
+ 
++  function handlePalettePick(item: PaletteItem) {
++    setPalette(null);
++    if (item.kind === "note") {
++      // Same request-state flow Today/Projects use to deep-link into Notes.
++      openNote(item.path);
++      return;
++    }
++    void Promise.resolve()
++      .then(() => item.command.run())
++      .catch((error) => setShellError((error as Error).message));
++  }
++
+   // Capture the activation when the callback is created. A callback retained
+   // by an old mount must not read the current epoch when it finally fires.
+   const projectsActivation = surfaceEpochs.current.Projects;
+@@ -753,6 +854,12 @@ export default function App() {
+         returnFocusTo={utilityReturnFocus}
+         restoreFocus={canMount}
+       />
++      <CommandPalette
++        open={palette !== null && canMount}
++        mode={palette ?? "commands"}
++        onClose={() => setPalette(null)}
++        onPick={handlePalettePick}
++      />
+     </MotionConfig>
+   );
+ }
+diff --git a/src/components/CommandPalette.tsx b/src/components/CommandPalette.tsx
+new file mode 100644
+index 0000000..32311f1
+--- /dev/null
++++ b/src/components/CommandPalette.tsx
+@@ -0,0 +1,372 @@
++import { useEffect, useMemo, useState } from "react";
++import type { WorkspaceFile } from "../../shared/types";
++import { api } from "../api";
++import { fuzzyScore } from "../lib/fuzzy";
++import { useShellCommands, type ShellCommand } from "../navigation";
++
++export type PaletteMode = "commands" | "notes";
++
++export type PaletteItem =
++  | { kind: "note"; path: string }
++  | { kind: "command"; command: ShellCommand };
++
++/**
++ * Session-scoped recents (never persisted): the most recently picked notes and
++ * commands lead their lists when no filter is typed.
++ */
++let recentNotePaths: string[] = [];
++let recentCommandIds: string[] = [];
++
++export function resetPaletteSession(): void {
++  recentNotePaths = [];
++  recentCommandIds = [];
++}
++
++function remember(item: PaletteItem): void {
++  if (item.kind === "note") {
++    recentNotePaths = [
++      item.path,
++      ...recentNotePaths.filter((path) => path !== item.path),
++    ].slice(0, 10);
++  } else {
++    recentCommandIds = [
++      item.command.id,
++      ...recentCommandIds.filter((id) => id !== item.command.id),
++    ].slice(0, 10);
++  }
++}
++
++/**
++ * App-wide open shortcuts: Ctrl/Cmd+K for commands, Ctrl/Cmd+O for the note
++ * quick switcher. The shell installs this; the palette itself owns Esc,
++ * arrows and Enter while open.
++ */
++export function installPaletteShortcuts(
++  open: (mode: PaletteMode) => void,
++): () => void {
++  const onKeyDown = (event: KeyboardEvent) => {
++    if (event.defaultPrevented) return;
++    if (
++      !(event.ctrlKey || event.metaKey) ||
++      event.altKey ||
++      event.shiftKey ||
++      event.key.length !== 1
++    ) {
++      return;
++    }
++    const key = event.key.toLowerCase();
++    if (key === "k") {
++      event.preventDefault();
++      open("commands");
++    } else if (key === "o") {
++      event.preventDefault();
++      open("notes");
++    }
++  };
++  window.addEventListener("keydown", onKeyDown);
++  return () => window.removeEventListener("keydown", onKeyDown);
++}
++
++const RESULT_LIMIT = 50;
++
++type Candidate = {
++  item: PaletteItem;
++  label: string;
++  key: string;
++  hint?: string;
++};
++
++function rank(candidates: Candidate[], filter: string, recents: string[]) {
++  const rows = candidates
++    .map((candidate) => {
++      const score = fuzzyScore(filter, candidate.label);
++      const recent = recents.indexOf(candidate.key);
++      return { candidate, score, recent };
++    })
++    .filter((row): row is { candidate: Candidate; score: number; recent: number } =>
++      row.score !== null,
++    );
++  rows.sort(
++    (a, b) =>
++      b.score - a.score ||
++      (a.recent < 0 ? Number.POSITIVE_INFINITY : a.recent) -
++        (b.recent < 0 ? Number.POSITIVE_INFINITY : b.recent) ||
++      a.candidate.label.localeCompare(b.candidate.label),
++  );
++  return rows.slice(0, RESULT_LIMIT).map((row) => row.candidate);
++}
++
++function isMarkdownNote(file: WorkspaceFile): boolean {
++  return (
++    file.kind === "text" &&
++    (/\.md$/i.test(file.path) ||
++      /\.markdown$/i.test(file.path) ||
++      file.mediaType === "text/markdown")
++  );
++}
++
++/**
++ * One overlay, two modes: "commands" lists the registered shell commands,
++ * "notes" is the quick switcher over the canonical workspace file listing.
++ * A leading ">" in the input switches the listing to actions (the registered
++ * commands), matching the quick-open convention.
++ */
++export function CommandPalette({
++  open,
++  mode,
++  onClose,
++  onPick,
++}: {
++  open: boolean;
++  mode: PaletteMode;
++  onClose: () => void;
++  onPick: (item: PaletteItem) => void;
++}) {
++  const [query, setQuery] = useState("");
++  const [notes, setNotes] = useState<WorkspaceFile[]>([]);
++  const [loading, setLoading] = useState(false);
++  const [loadError, setLoadError] = useState("");
++  const [active, setActive] = useState(0);
++  const commands = useShellCommands();
++
++  useEffect(() => {
++    if (!open) return;
++    setQuery("");
++    setActive(0);
++  }, [open, mode]);
++
++  useEffect(() => {
++    if (!open || mode !== "notes") return;
++    let live = true;
++    setLoading(true);
++    setLoadError("");
++    (async () => {
++      try {
++        // The quick switcher targets the canonical Markdown workspace, the
++        // same one the openNote flow opens into.
++        const workspace = await api.workspace();
++        const listing = await api.files(workspace.id);
++        if (!live) return;
++        setNotes(listing.filter(isMarkdownNote));
++      } catch (error) {
++        if (live) {
++          setLoadError((error as Error).message || "Could not load notes.");
++        }
++      } finally {
++        if (live) setLoading(false);
++      }
++    })();
++    return () => {
++      live = false;
++    };
++  }, [open, mode]);
++
++  const actionsOnly = query.startsWith(">");
++  const filter = (actionsOnly ? query.slice(1) : query).trim();
++  const showCommands = mode === "commands" || actionsOnly;
++
++  const items = useMemo(() => {
++    if (showCommands) {
++      return rank(
++        commands.map((command) => ({
++          item: { kind: "command", command } as PaletteItem,
++          label: command.title,
++          key: command.id,
++          hint: command.hint,
++        })),
++        filter,
++        recentCommandIds,
++      );
++    }
++    return rank(
++      notes.map((note) => ({
++        item: { kind: "note", path: note.path } as PaletteItem,
++        label: note.path,
++        key: note.path,
++      })),
++      filter,
++      recentNotePaths,
++    );
++    // eslint-disable-next-line react-hooks/exhaustive-deps -- open re-ranks on reopen so recents are picked up
++  }, [showCommands, filter, commands, notes, open]);
++
++  useEffect(() => {
++    setActive(0);
++  }, [items]);
++
++  const activeIndex = items.length === 0 ? -1 : Math.min(active, items.length - 1);
++
++  function pick(item: PaletteItem) {
++    remember(item);
++    onPick(item);
++  }
++
++  function onKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
++    if (event.key === "Escape") {
++      event.preventDefault();
++      event.stopPropagation();
++      onClose();
++      return;
++    }
++    if (event.key === "ArrowDown") {
++      event.preventDefault();
++      if (items.length > 0) setActive((current) => (current + 1) % items.length);
++      return;
++    }
++    if (event.key === "ArrowUp") {
++      event.preventDefault();
++      if (items.length > 0) {
++        setActive((current) => (current - 1 + items.length) % items.length);
++      }
++      return;
++    }
++    if (event.key === "Enter") {
++      event.preventDefault();
++      const top = items[activeIndex] ?? items[0];
++      if (top) pick(top.item);
++    }
++  }
++
++  if (!open) return null;
++
++  const dialogLabel = mode === "commands" ? "Command palette" : "Note switcher";
++  const status = loading
++    ? "Loading notes…"
++    : loadError
++      ? loadError
++      : items.length === 0
++        ? "No matches"
++        : "";
++
++  return (
++    <div
++      style={{
++        position: "fixed",
++        inset: 0,
++        zIndex: 60,
++        display: "flex",
++        justifyContent: "center",
++        alignItems: "flex-start",
++        background: "rgba(0, 0, 0, 0.45)",
++      }}
++    >
++      <div
++        role="dialog"
++        aria-modal="true"
++        aria-label={dialogLabel}
++        onKeyDown={onKeyDown}
++        style={{
++          marginTop: "12vh",
++          width: "min(560px, 92vw)",
++          background: "var(--raised)",
++          border: "1px solid var(--border)",
++          borderRadius: 12,
++          boxShadow: "0 12px 40px rgba(0, 0, 0, 0.45)",
++          overflow: "hidden",
++        }}
++      >
++        <input
++          autoFocus
++          aria-label="Palette search"
++          value={query}
++          placeholder={
++            showCommands ? "Search commands…" : "Search notes… (type > for actions)"
++          }
++          onChange={(event) => setQuery(event.target.value)}
++          aria-activedescendant={
++            activeIndex >= 0 ? `palette-option-${activeIndex}` : undefined
++          }
++          style={{
++            width: "100%",
++            boxSizing: "border-box",
++            padding: "12px 14px",
++            fontSize: 14,
++            color: "var(--text)",
++            background: "var(--surface)",
++            border: "none",
++            borderBottom: "1px solid var(--border)",
++          }}
++        />
++        <ul
++          role="listbox"
++          aria-label={showCommands ? "Commands" : "Notes"}
++          style={{
++            listStyle: "none",
++            margin: 0,
++            padding: 4,
++            maxHeight: 320,
++            overflowY: "auto",
++          }}
++        >
++          {items.map((candidate, index) => {
++            const item = candidate.item;
++            return (
++              <li
++                key={candidate.key}
++                id={`palette-option-${index}`}
++                role="option"
++                aria-label={candidate.label}
++                aria-selected={index === activeIndex}
++                onClick={() => pick(item)}
++                onMouseEnter={() => setActive(index)}
++                style={{
++                  display: "flex",
++                  alignItems: "baseline",
++                  gap: 8,
++                  padding: "8px 12px",
++                  borderRadius: 6,
++                  cursor: "pointer",
++                  fontSize: 13,
++                  color: "var(--text)",
++                  background:
++                    index === activeIndex ? "var(--selected)" : "transparent",
++                }}
++              >
++                <span
++                  style={{
++                    overflow: "hidden",
++                    textOverflow: "ellipsis",
++                    whiteSpace: "nowrap",
++                  }}
++                >
++                  {candidate.label}
++                </span>
++                {candidate.hint && (
++                  <span style={{ color: "var(--muted)", fontSize: 12 }}>
++                    {candidate.hint}
++                  </span>
++                )}
++              </li>
++            );
++          })}
++        </ul>
++        {status && (
++          <p
++            role="status"
++            style={{
++              margin: 0,
++              padding: "8px 14px",
++              fontSize: 12,
++              color: "var(--muted)",
++            }}
++          >
++            {status}
++          </p>
++        )}
++        {!status && (
++          <p
++            style={{
++              margin: 0,
++              padding: "8px 14px",
++              fontSize: 12,
++              color: "var(--muted)",
++              borderTop: "1px solid var(--border)",
++            }}
++          >
++            ↑↓ navigate · Enter open · Esc close
++          </p>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/src/lib/fuzzy.ts b/src/lib/fuzzy.ts
+new file mode 100644
+index 0000000..c1302c1
+--- /dev/null
++++ b/src/lib/fuzzy.ts
+@@ -0,0 +1,84 @@
++/**
++ * Pure fuzzy scorer for palette-style matching.
++ *
++ * `fuzzyScore(query, text)` returns null unless `query` is a case-insensitive
++ * subsequence of `text`. Matches score higher when they are contiguous, sit at
++ * word boundaries, and start early; longer texts lose a little ground so a
++ * short exact hit outranks a sprawling one. An empty query matches everything
++ * equally (score 0), which keeps unfiltered listings in caller-defined order.
++ */
++
++const WORD_BOUNDARIES = new Set([
++  " ",
++  "\t",
++  "/",
++  "\\",
++  "-",
++  "_",
++  ".",
++  "(",
++  ")",
++  "[",
++  "]",
++  "{",
++  "}",
++  ",",
++  ":",
++  ";",
++  "'",
++  '"',
++  "`",
++  "#",
++  "@",
++  "&",
++  "+",
++  "=",
++]);
++
++const MATCH_BASE = 10;
++const WORD_START = 12;
++const TEXT_START = 4;
++const CONTIGUOUS = 8;
++const GAP = 2;
++const LEAD = 1;
++const LEAD_CAP = 20;
++const LENGTH = 0.01;
++
++export function fuzzyScore(query: string, text: string): number | null {
++  if (query.length === 0) return 0;
++  const q = query.toLowerCase();
++  const t = text.toLowerCase();
++  if (q.length > t.length) return null;
++  // prev[j] = best score for matching q[0..i] with q[i] placed on t[j].
++  let prev: (number | null)[] = new Array(t.length).fill(null);
++  let cur: (number | null)[] = new Array(t.length).fill(null);
++  for (let i = 0; i < q.length; i++) {
++    cur.fill(null);
++    for (let j = 0; j < t.length; j++) {
++      if (t[j] !== q[i]) continue;
++      let bonus = MATCH_BASE;
++      if (j === 0) bonus += TEXT_START;
++      else if (WORD_BOUNDARIES.has(t[j - 1])) bonus += WORD_START;
++      if (i === 0) {
++        cur[j] = bonus - Math.min(j, LEAD_CAP) * LEAD;
++        continue;
++      }
++      let best: number | null = null;
++      for (let k = 0; k < j; k++) {
++        const before = prev[k];
++        if (before === null) continue;
++        const gap = j - k - 1;
++        const candidate = before + (gap === 0 ? CONTIGUOUS : -gap * GAP);
++        if (best === null || candidate > best) best = candidate;
++      }
++      if (best !== null) cur[j] = best + bonus;
++    }
++    [prev, cur] = [cur, prev];
++  }
++  let best: number | null = null;
++  for (const score of prev) {
++    if (score !== null && (best === null || score > best)) best = score;
++  }
++  if (best === null) return null;
++  return best - t.length * LENGTH;
++}
+diff --git a/src/navigation.ts b/src/navigation.ts
+index f7259e1..dda8840 100644
+--- a/src/navigation.ts
++++ b/src/navigation.ts
+@@ -285,3 +285,54 @@ export function useShellUtilities(): readonly ShellUtility[] {
+     () => utilitySnapshot,
+   );
+ }
++
++/* -------------------------------------------------------------------------
++ * Minimal command slot for the command palette. Surfaces register their
++ * actions here (Notes: open daily note, toggle preview, new note — later
++ * surfaces register more) without editing the palette or the shell.
++ * ---------------------------------------------------------------------- */
++
++export type ShellCommand = {
++  id: string;
++  title: string;
++  hint?: string;
++  run: () => void | Promise<void>;
++};
++
++const commandRegistry = new Map<string, ShellCommand>();
++const commandListeners = new Set<() => void>();
++let commandSnapshot: readonly ShellCommand[] = [];
++
++function refreshCommands() {
++  commandSnapshot = [...commandRegistry.values()];
++  for (const listener of commandListeners) listener();
++}
++
++function subscribeCommands(listener: () => void) {
++  commandListeners.add(listener);
++  return () => commandListeners.delete(listener);
++}
++
++export function registerShellCommand(command: ShellCommand): () => void {
++  commandRegistry.set(command.id, command);
++  refreshCommands();
++  return () => {
++    if (commandRegistry.get(command.id) === command) {
++      commandRegistry.delete(command.id);
++      refreshCommands();
++    }
++  };
++}
++
++export function resetShellCommands(): void {
++  commandRegistry.clear();
++  refreshCommands();
++}
++
++export function useShellCommands(): readonly ShellCommand[] {
++  return useSyncExternalStore(
++    subscribeCommands,
++    () => commandSnapshot,
++    () => commandSnapshot,
++  );
++}
+diff --git a/tests/command-palette.test.tsx b/tests/command-palette.test.tsx
+new file mode 100644
+index 0000000..4397c54
+--- /dev/null
++++ b/tests/command-palette.test.tsx
+@@ -0,0 +1,219 @@
++// @vitest-environment jsdom
++import React from "react";
++import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
++import { cleanup, render, screen, waitFor } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++
++const { workspace, files } = vi.hoisted(() => ({
++  workspace: vi.fn(),
++  files: vi.fn(),
++}));
++
++vi.mock("../src/api", () => ({
++  api: { workspace, files },
++  isDemo: false,
++}));
++
++import { fuzzyScore } from "../src/lib/fuzzy";
++import {
++  CommandPalette,
++  installPaletteShortcuts,
++  resetPaletteSession,
++  type PaletteItem,
++} from "../src/components/CommandPalette";
++import {
++  registerShellCommand,
++  resetShellCommands,
++} from "../src/navigation";
++
++function noteFile(path: string) {
++  return {
++    path,
++    kind: "text" as const,
++    revision: "rev",
++    size: 10,
++    mediaType: "text/markdown",
++  };
++}
++
++beforeEach(() => {
++  resetPaletteSession();
++  resetShellCommands();
++  workspace.mockResolvedValue({
++    id: "ws1",
++    name: "Vault",
++    root: "/vault",
++    excludes: [],
++    dailyPattern: "Daily/YYYY-MM-DD.md",
++  });
++  files.mockResolvedValue([
++    noteFile("axb.md"),
++    noteFile("zzz.md"),
++    noteFile("ab.md"),
++    { path: "src/notes.ts", kind: "text", revision: "rev", size: 5, mediaType: "text/plain" },
++    { path: "assets/logo.png", kind: "binary", revision: "rev", size: 5, mediaType: "image/png" },
++  ]);
++});
++
++afterEach(() => {
++  cleanup();
++  vi.resetAllMocks();
++});
++
++describe("fuzzyScore", () => {
++  test("subsequence match: \"scf\" matches \"Save current file\" and beats \"Scale\"", () => {
++    const better = fuzzyScore("scf", "Save current file");
++    const worse = fuzzyScore("scf", "Scale");
++    expect(better).not.toBeNull();
++    expect(worse).toBeNull();
++    expect(better!).toBeGreaterThan(worse ?? -Infinity);
++  });
++
++  test("contiguous matches beat gapped matches", () => {
++    const contiguous = fuzzyScore("ab", "ab.md");
++    const gapped = fuzzyScore("ab", "axb.md");
++    expect(contiguous).not.toBeNull();
++    expect(gapped).not.toBeNull();
++    expect(contiguous!).toBeGreaterThan(gapped!);
++  });
++
++  test("no subsequence yields null; matching is case-insensitive", () => {
++    expect(fuzzyScore("xyz", "abc")).toBeNull();
++    expect(fuzzyScore("SCF", "save CURRENT file")).not.toBeNull();
++  });
++});
++
++describe("CommandPalette", () => {
++  test("renders notes in score order from the workspace file listing", async () => {
++    render(
++      <CommandPalette open mode="notes" onClose={() => {}} onPick={() => {}} />,
++    );
++    await waitFor(() => expect(files).toHaveBeenCalledWith("ws1"));
++    await screen.findByRole("option", { name: "zzz.md" });
++    const input = screen.getByRole("textbox");
++    await userEvent.type(input, "ab");
++    const labels = screen
++      .getAllByRole("option")
++      .map((option) => option.getAttribute("aria-label"));
++    // Score order: contiguous "ab.md" first, gapped "axb.md" second, and
++    // non-matching notes (zzz.md, src/notes.ts, assets/logo.png) are gone.
++    expect(labels).toEqual(["ab.md", "axb.md"]);
++  });
++
++  test("Enter calls onPick with the top hit", async () => {
++    const onPick = vi.fn();
++    render(
++      <CommandPalette open mode="notes" onClose={() => {}} onPick={onPick} />,
++    );
++    await screen.findByRole("option", { name: "zzz.md" });
++    const user = userEvent.setup();
++    const input = screen.getByRole("textbox");
++    await user.click(input);
++    await user.type(input, "ab");
++    await user.keyboard("{Enter}");
++    expect(onPick).toHaveBeenCalledTimes(1);
++    expect(onPick).toHaveBeenCalledWith({ kind: "note", path: "ab.md" });
++  });
++
++  test("Esc closes; ArrowDown moves the active option and Enter picks it", async () => {
++    const onClose = vi.fn();
++    const onPick = vi.fn();
++    render(
++      <CommandPalette open mode="notes" onClose={onClose} onPick={onPick} />,
++    );
++    await screen.findByRole("option", { name: "zzz.md" });
++    const user = userEvent.setup();
++    const input = screen.getByRole("textbox");
++    await user.click(input);
++    await user.keyboard("{ArrowDown}");
++    const options = screen.getAllByRole("option");
++    expect(options[1].getAttribute("aria-selected")).toBe("true");
++    await user.keyboard("{Enter}");
++    expect(onPick).toHaveBeenCalledWith({ kind: "note", path: "axb.md" });
++    await user.keyboard("{Escape}");
++    expect(onClose).toHaveBeenCalled();
++  });
++
++  test("commands mode lists registered commands and picks one", async () => {
++    const run = vi.fn();
++    registerShellCommand({
++      id: "notes.new",
++      title: "New note",
++      hint: "Notes",
++      run,
++    });
++    registerShellCommand({ id: "notes.daily", title: "Open daily note", run });
++    const onPick = vi.fn();
++    render(
++      <CommandPalette open mode="commands" onClose={() => {}} onPick={onPick} />,
++    );
++    await screen.findByRole("option", { name: "New note" });
++    expect(screen.getByRole("option", { name: "Open daily note" })).toBeTruthy();
++    const user = userEvent.setup();
++    const input = screen.getByRole("textbox");
++    await user.click(input);
++    await user.keyboard("{Enter}");
++    expect(onPick).toHaveBeenCalledWith({
++      kind: "command",
++      command: expect.objectContaining({ id: "notes.new" }),
++    });
++  });
++
++  test("a \">\" prefix switches the listing to actions", async () => {
++    registerShellCommand({ id: "notes.new", title: "New note", run: vi.fn() });
++    render(
++      <CommandPalette open mode="notes" onClose={() => {}} onPick={() => {}} />,
++    );
++    await screen.findByRole("option", { name: "zzz.md" });
++    const input = screen.getByRole("textbox");
++    await userEvent.type(input, ">new");
++    expect(screen.getByRole("option", { name: "New note" })).toBeTruthy();
++    expect(screen.queryByRole("option", { name: "ab.md" })).toBeNull();
++  });
++
++  test("recents first on an empty query, session state only", async () => {
++    files.mockResolvedValue([noteFile("b.md"), noteFile("a.md")]);
++    const onPick = vi.fn();
++    const first = render(
++      <CommandPalette open mode="notes" onClose={() => {}} onPick={onPick} />,
++    );
++    await screen.findByRole("option", { name: "b.md" });
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("textbox"));
++    await user.keyboard("{ArrowDown}{Enter}");
++    expect(onPick).toHaveBeenCalledWith({ kind: "note", path: "b.md" });
++    first.unmount();
++    render(
++      <CommandPalette open mode="notes" onClose={() => {}} onPick={() => {}} />,
++    );
++    await screen.findByRole("option", { name: "a.md" });
++    const labels = screen
++      .getAllByRole("option")
++      .map((option) => option.getAttribute("aria-label"));
++    expect(labels).toEqual(["b.md", "a.md"]);
++  });
++});
++
++describe("installPaletteShortcuts", () => {
++  test("Ctrl/Cmd+K opens commands and Ctrl/Cmd+O opens notes", () => {
++    const open = vi.fn();
++    const stop = installPaletteShortcuts(open);
++    window.dispatchEvent(
++      new KeyboardEvent("keydown", { key: "k", ctrlKey: true, cancelable: true }),
++    );
++    window.dispatchEvent(
++      new KeyboardEvent("keydown", { key: "o", metaKey: true, cancelable: true }),
++    );
++    window.dispatchEvent(
++      new KeyboardEvent("keydown", { key: "j", ctrlKey: true, cancelable: true }),
++    );
++    expect(open).toHaveBeenNthCalledWith(1, "commands");
++    expect(open).toHaveBeenNthCalledWith(2, "notes");
++    expect(open).toHaveBeenCalledTimes(2);
++    stop();
++    window.dispatchEvent(
++      new KeyboardEvent("keydown", { key: "k", ctrlKey: true, cancelable: true }),
++    );
++    expect(open).toHaveBeenCalledTimes(2);
++  });
++});

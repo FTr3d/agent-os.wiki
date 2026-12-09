@@ -1,0 +1,799 @@
+diff --git a/server/links.ts b/server/links.ts
+index d90a879..285f22e 100644
+--- a/server/links.ts
++++ b/server/links.ts
+@@ -118,6 +118,28 @@ export function linkFor(
+     from?: string;
+     alias?: string;
+   },
++): string {
++  const text = linkTextFor(target, options);
++
++  const alias = options.alias;
++  if ((options.settings ?? DEFAULT_LINKS).useMarkdownLinks) {
++    const href = markdownHref(text);
++    return `[${alias ?? posix.basename(text)}](${href})`;
++  }
++  return alias && alias !== text
++    ? `[[${text}|${alias}]]`
++    : `[[${text}]]`;
++}
++
++/**
++ * The path-text half of `linkFor`: shortest-unique / source-relative /
++ * vault-root per the vault's settings. `linkFor` renders this text into a
++ * full link; rename rewriting keeps each link's own written syntax and only
++ * re-points the target text through these same rules.
++ */
++export function linkTextFor(
++  target: string,
++  options: { notes: string[]; settings?: LinkSettings; from?: string },
+ ): string {
+   const settings = options.settings ?? DEFAULT_LINKS;
+   const targetPath = strip(target);
+@@ -129,17 +151,14 @@ export function linkFor(
+       posix.basename(targetPath);
+   else text = shortestUnique(targetPath, options.notes);
+   if (!text) text = posix.basename(targetPath);
++  return text;
++}
+ 
+-  const alias = options.alias;
+-  if (settings.useMarkdownLinks) {
+-    const href = /[\s()]/.test(text)
+-      ? `<${text.replace(/ /g, "%20")}.md>`
+-      : `${text}.md`;
+-    return `[${alias ?? posix.basename(text)}](${href})`;
+-  }
+-  return alias && alias !== text
+-    ? `[[${text}|${alias}]]`
+-    : `[[${text}]]`;
++/** Markdown-link destination for a path text, angle-bracketed when required. */
++function markdownHref(text: string): string {
++  return /[\s()]/.test(text)
++    ? `<${text.replace(/ /g, "%20")}.md>`
++    : `${text}.md`;
+ }
+ 
+ /**
+@@ -761,3 +780,257 @@ export function buildBacklinkIndex(
+   }
+   return index;
+ }
++
++/* ------------------------------------------------------------------ *
++ * Rename/move link rewriting
++ * ------------------------------------------------------------------ */
++
++/**
++ * Span of the trimmed target text inside a wikilink's inner span, matching
++ * `parseWikiTarget`'s reading (`#heading` and `|alias` are not the target).
++ */
++function wikiTargetSpan(inner: string): { start: number; end: number } | null {
++  if (!inner || inner.length > 512 || /[\n\r[\]]/.test(inner)) return null;
++  const pipe = inner.indexOf("|");
++  const left = pipe === -1 ? inner : inner.slice(0, pipe);
++  const hash = left.indexOf("#");
++  const raw = hash === -1 ? left : left.slice(0, hash);
++  const lead = raw.length - raw.trimStart().length;
++  const trimmed = raw.trim();
++  if (!trimmed) return null;
++  return { start: lead, end: lead + trimmed.length };
++}
++
++/**
++ * Destination span inside a link's source (`[label](dest "title")`,
++ * `<note:…>` autolink, or `[id]: dest "title"` definition), so a rewrite can
++ * replace the destination alone and leave the label, title and punctuation
++ * byte-exact. Returns null when the source cannot be scanned — the token is
++ * then left untouched rather than guessed at.
++ */
++function destinationSpan(
++  slice: string,
++  form: "link" | "definition" | "autolink",
++): { start: number; end: number } | null {
++  let i = 0;
++  if (form === "autolink") {
++    if (slice[0] !== "<") return null;
++    const close = slice.indexOf(">");
++    return close === -1 ? null : { start: 1, end: close };
++  }
++  while (i < slice.length && (slice[i] === " " || slice[i] === "\t")) i++;
++  if (slice[i] !== "[") return null;
++  let depth = 0;
++  for (; i < slice.length; i++) {
++    const c = slice[i];
++    if (c === "\\") {
++      i++;
++      continue;
++    }
++    if (c === "[") depth += 1;
++    else if (c === "]") {
++      depth -= 1;
++      if (depth === 0) {
++        i++;
++        break;
++      }
++    }
++  }
++  if (form === "link") {
++    if (slice[i] !== "(") return null;
++    i++;
++  } else {
++    if (slice[i] !== ":") return null;
++    i++;
++    while (i < slice.length && (slice[i] === " " || slice[i] === "\t")) i++;
++  }
++  if (slice[i] === "<") {
++    const close = slice.indexOf(">", i + 1);
++    return close === -1 ? null : { start: i + 1, end: close };
++  }
++  const start = i;
++  let parens = 0;
++  for (; i < slice.length; i++) {
++    const c = slice[i];
++    if (c === "\\") {
++      i++;
++      continue;
++    }
++    if (c === "(") parens += 1;
++    else if (c === ")") {
++      if (parens === 0) break;
++      parens -= 1;
++    } else if (c === " " || c === "\t" || c === "\n" || c === "\r") break;
++  }
++  return { start, end: i };
++}
++
++type RewriteEdit = { start: number; end: number; replacement: string };
++
++/**
++ * Pure rename rewrite. Returns new contents for every file that referenced
++ * `from` — only links that resolved to `from` BEFORE the move are touched, so
++ * unresolved and ambiguous links stay byte-identical (Review Focus 3). New
++ * target text follows `linkTextFor` (the `linkFor` rules: shortest-unique /
++ * source-relative / vault-root per `settings`); each link keeps its own
++ * written syntax (wikilink, Markdown link, reference definition, `note:` URL)
++ * and everything outside the target text — alias, heading, label, title,
++ * escapes — is preserved byte-exact. Unreadable entries (`content: null`)
++ * keep their namespace so duplicate basenames stay ambiguous, but contribute
++ * no rewrites. The renamed note may appear in the result (its own self-links
++ * follow the move; relative text is computed from its new location).
++ */
++export function rewriteLinks(
++  files: { path: string; content: string | null }[],
++  from: string,
++  to: string,
++  settings: LinkSettings,
++): { path: string; content: string }[] {
++  const notes = Array.from(new Set(files.map((file) => file.path)));
++  const noteSet = new Set(notes);
++  // New-link text is written against the post-move namespace.
++  const renamedNotes = notes.map((path) => (path === from ? to : path));
++  const out: { path: string; content: string }[] = [];
++  const scanned = new Set<string>();
++
++  for (const file of files) {
++    if (scanned.has(file.path)) continue;
++    scanned.add(file.path);
++    if (file.content === null) continue;
++    const content = file.content;
++    // The moved note itself rewrites relative to where it will live.
++    const sourcePath = file.path === from ? to : file.path;
++
++    const root = parseMarkdown(content);
++    // First definition wins (CommonMark); a definition is link machinery and
++    // is rewritten only when a reference resolves through it to `from`.
++    const defs = new Map<string, { url: string; node: MdNode }>();
++    const collect = (node: MdNode) => {
++      if (
++        node.type === "definition" &&
++        node.identifier &&
++        typeof node.url === "string"
++      ) {
++        const key = normalizeIdentifier(node.identifier);
++        if (!defs.has(key)) defs.set(key, { url: node.url, node });
++      }
++      for (const child of node.children ?? []) collect(child);
++    };
++    collect(root);
++
++    const resolveTo = (target: string | null, exact: string | null) => {
++      if (exact !== null) return noteSet.has(exact) ? exact : null;
++      if (target)
++        return resolveObsidianNote(target, notes, file.path, settings).path;
++      return null;
++    };
++    const newTargetText = () =>
++      linkTextFor(to, { notes: renamedNotes, settings, from: sourcePath });
++
++    const edits: RewriteEdit[] = [];
++    const defEdits = new Map<MdNode, RewriteEdit>();
++
++    const rewriteDestination = (
++      node: MdNode,
++      resolvedVia: { target: string | null; exact: string | null },
++    ) => {
++      const pos = node.position;
++      if (!pos || typeof node.url !== "string") return;
++      const slice = content.slice(pos.start.offset, pos.end.offset);
++      const form =
++        node.type === "definition"
++          ? "definition"
++          : slice.startsWith("<")
++            ? "autolink"
++            : "link";
++      const span = destinationSpan(slice, form);
++      if (!span) return;
++      const replacement =
++        resolvedVia.exact !== null
++          ? // The reader's own resolved-link URL: the exact new path.
++            NOTE_SCHEME + encodeURIComponent(to)
++          : markdownHref(newTargetText()) + destinationSuffix(node.url);
++      const edit = {
++        start: pos.start.offset + span.start,
++        end: pos.start.offset + span.end,
++        replacement,
++      };
++      if (node.type === "definition") defEdits.set(node, edit);
++      else edits.push(edit);
++    };
++
++    const visit = (node: MdNode): void => {
++      const pos = node.position;
++      switch (node.type) {
++        case "text": {
++          if (!pos) break;
++          const slice = content.slice(pos.start.offset, pos.end.offset);
++          for (const m of slice.matchAll(WIKILINK)) {
++            const at = m.index ?? 0;
++            if (isEscaped(slice, at)) continue;
++            const inner = m[2];
++            const span = wikiTargetSpan(inner);
++            if (!span) continue;
++            const target = parseWikiTarget(inner);
++            if (!target || resolveTo(target, null) !== from) continue;
++            // Replace only the target text: `!`, `#heading` and `|alias`
++            // stay byte-exact around it.
++            const innerStart = pos.start.offset + at + m[1].length + 2;
++            edits.push({
++              start: innerStart + span.start,
++              end: innerStart + span.end,
++              replacement: newTargetText(),
++            });
++          }
++          break;
++        }
++        case "link": {
++          if (!pos || typeof node.url !== "string") break;
++          const via = classifyDestination(node.url);
++          if (resolveTo(via.target, via.exact) === from)
++            rewriteDestination(node, via);
++          break; // the label is link source, never rewritten
++        }
++        case "linkReference": {
++          if (!pos) break;
++          const def = defs.get(normalizeIdentifier(node.identifier ?? ""));
++          if (!def) break;
++          const via = classifyDestination(def.url);
++          if (resolveTo(via.target, via.exact) === from)
++            rewriteDestination(def.node, via);
++          break;
++        }
++        case "image":
++        case "imageReference":
++        case "definition":
++        case "code":
++        case "inlineCode":
++        case "html":
++          break; // assets, link machinery and code: never rewritten here
++        default:
++          for (const child of node.children ?? []) visit(child);
++      }
++    };
++    visit(root);
++    for (const edit of defEdits.values()) edits.push(edit);
++
++    if (!edits.length) continue;
++    let rewritten = content;
++    edits.sort((a, b) => b.start - a.start);
++    for (const edit of edits) {
++      rewritten =
++        rewritten.slice(0, edit.start) + edit.replacement + rewritten.slice(edit.end);
++    }
++    out.push({ path: file.path, content: rewritten });
++  }
++  return out;
++}
++
++/** Fragment/query tail of a raw destination, preserved verbatim on rewrite. */
++function destinationSuffix(raw: string): string {
++  const hash = raw.indexOf("#");
++  const query = raw.indexOf("?");
++  const at =
++    hash === -1 ? query : query === -1 ? hash : Math.min(hash, query);
++  return at === -1 ? "" : raw.slice(at);
++}
+diff --git a/server/store.ts b/server/store.ts
+index f77a908..b23bc38 100644
+--- a/server/store.ts
++++ b/server/store.ts
+@@ -9,9 +9,11 @@ import type {
+   NoteSearchHit,
+   NoteSearchResult,
+   NoteSearchWarning,
++  RenameResult,
+   TrashItem,
+ } from "../shared/types.js";
+ import { ApiError, resolveContained, validateWorkspacePath } from "./files.js";
++import { readLinkSettingsDetail, rewriteLinks } from "./links.js";
+ import { policyExclusion } from "./workspace.js";
+ 
+ /** Hard ceiling for reading a Markdown note through the JSON note route. */
+@@ -514,17 +516,59 @@ export class Store {
+       throw new ApiError(409, "Note changed. Reload before retrying.");
+     return note;
+   }
+-  async rename(input: unknown, to: unknown, expected: unknown) {
++  /**
++   * Rename/move with link rewriting: every link that resolved to the old path
++   * before the move is re-pointed through the vault's link rules, in the same
++   * mutation as the move (so the recovery journal covers all of it). Rewritten
++   * files change bytes — their revisions move and a stale write gets a clean
++   * 409. Files whose rewrite is byte-identical (a move that keeps the link
++   * text valid) are left untouched: no write, no revision churn. Returns the
++   * moved note plus the sorted list of other rewritten paths.
++   */
++  async rename(
++    input: unknown,
++    to: unknown,
++    expected: unknown,
++  ): Promise<RenameResult> {
+     const note = await this.checked(input, expected);
+     const target = this.validate(to);
+     const source = await this.safe(note.path);
+     const sourceMode = (await fs.stat(source)).mode & 0o777;
+-    await this.create(target, note.content, sourceMode, {
++    // Resolve links against the vault as it stands before the move: the same
++    // listing and exclusions GET /api/backlinks uses. Unreadable notes keep
++    // their path in the namespace (a duplicate basename stays ambiguous).
++    const files: { path: string; content: string | null }[] = [];
++    const contents = new Map<string, string>();
++    for (const entry of await this.list()) {
++      if (entry.kind !== "file") continue;
++      try {
++        const content = (await this.read(entry.path)).content;
++        files.push({ path: entry.path, content });
++        contents.set(entry.path, content);
++      } catch {
++        files.push({ path: entry.path, content: null });
++      }
++    }
++    const detail = await readLinkSettingsDetail(this.workspaceRoot);
++    const rewrites = rewriteLinks(files, note.path, target, detail.settings);
++    const movedContent =
++      rewrites.find((entry) => entry.path === note.path)?.content ?? note.content;
++    await this.create(target, movedContent, sourceMode, {
+       enforceWriteLimit: false,
+     });
+     await fs.unlink(source);
+     await this.fsyncDirectory(dirname(source));
+-    return this.read(target);
++    const rewritten: string[] = [];
++    for (const entry of rewrites) {
++      if (entry.path === note.path) continue; // reported as `note`
++      if (contents.get(entry.path) === entry.content) continue;
++      // Existing-file publish path: atomic + fsynced, like every other write.
++      await this.atomic(await this.safe(entry.path), entry.content);
++      rewritten.push(entry.path);
++    }
++    rewritten.sort((a, b) => a.localeCompare(b));
++    const moved = await this.read(target);
++    return { ...moved, note: moved, rewritten };
+   }
+   async trash(input: unknown, expected: unknown) {
+     const note = await this.checked(input, expected);
+diff --git a/shared/types.ts b/shared/types.ts
+index e8a70f9..60c569e 100644
+--- a/shared/types.ts
++++ b/shared/types.ts
+@@ -529,3 +529,17 @@ export type AuthStatus = {
+ 
+ export type BacklinkHit = { source: string; line: number; context: string };
+ export type BacklinksResult = { linked: BacklinkHit[]; unlinked: BacklinkHit[] };
++
++/**
++ * Result of `store.rename`: the moved note (`note`) plus every other note
++ * whose links were rewritten to follow it (`rewritten`, sorted). Rewritten
++ * notes change bytes, so their revisions move and a stale write gets a clean
++ * 409. The moved note's fields are mirrored at the top level because the
++ * `/rename` response has always serialized as a bare `Note`
++ * (`src/api.ts` `request<Note>`; `XWorkspace` `setNote(renamed)`), and those
++ * consumers are outside the rename-rewrite change's scope.
++ */
++export type RenameResult = Note & {
++  note: Note;
++  rewritten: string[];
++};
+diff --git a/tests/demo-backlinks-parity.test.ts b/tests/demo-backlinks-parity.test.ts
+new file mode 100644
+index 0000000..ebf22a0
+--- /dev/null
++++ b/tests/demo-backlinks-parity.test.ts
+@@ -0,0 +1,130 @@
++import { expect, test } from "vitest";
++import { buildBacklinkIndex } from "../server/links";
++import { reviewedDemoApi as createDemoApi } from "./policy-fixture";
++import type { WorkspaceLinkSettings } from "../shared/types";
++
++/**
++ * Drift guard for the demo adapter's client-safe backlink port
++ * (`src/demo.ts` re-implements `server/links.ts`'s index semantics because
++ * `server/**` cannot ship in the browser bundle). The expected results are
++ * computed by importing the server's own `buildBacklinkIndex` — never
++ * duplicated as literals — so the committed probe fails whenever either copy
++ * changes behavior relative to the other. The fixture exercises every
++ * link-shape class the two copies must agree on.
++ */
++
++const settings: WorkspaceLinkSettings = {
++  workspaceId: "x-canonical",
++  useMarkdownLinks: false,
++  newLinkFormat: "shortest",
++  source: "default",
++  detail: "parity probe — values other than newLinkFormat are unused",
++};
++
++const alpha = [
++  "# Alpha",
++  "",
++  "Wikilink: [[Archive/Beta]] resolves by suffix.",
++  "",
++  "Alias: [[Archive/Beta|the archived one]].",
++  "",
++  "Markdown: [x](Notes/Beta.md).",
++  "",
++  "Root-relative: [y](/Archive/Beta.md).",
++  "",
++  "Note form: [z](note:Notes/Beta.md).",
++  "",
++  "Reference: [r][dup] and [r2][dup].",
++  "",
++  "[dup]: Notes/Beta.md",
++  "[dup]: Nope.md",
++  "",
++  "Plain Beta and beta and BETA mentions here.",
++  "",
++  "Fenced code:",
++  "",
++  "```",
++  "Beta in a fence",
++  "```",
++  "",
++  "Inline code with `Beta` inside.",
++  "",
++  "<div>Beta in raw html</div>",
++  "",
++  "Escaped \\[[Beta]] stays literal.",
++  "",
++  "Bare [[Beta]] is ambiguous.",
++  "",
++  "[[Nope]] unresolved stays inert.",
++].join("\n");
++
++const fixture: { path: string; content: string }[] = [
++  // Duplicate basename pair: bare `[[Beta]]` stays ambiguous, unlinked
++  // mentions of "Beta" fan out to both notes, self-mentions are excluded.
++  { path: "Notes/Beta.md", content: "# Beta\n\nBack to [[Alpha]]. Beta mentions itself once.\n" },
++  { path: "Archive/Beta.md", content: "# Archived Beta\n\nNothing links out from here.\n" },
++  // Every link-shape and exclusion class in one source note.
++  { path: "Notes/Alpha.md", content: alpha },
++];
++
++function demoStorage() {
++  const store = new Map<string, string>();
++  return {
++    getItem: (key: string) => store.get(key) ?? null,
++    setItem: (key: string, value: string) => void store.set(key, value),
++  };
++}
++
++test("demo getBacklinks stays byte-equal to the server buildBacklinkIndex", async () => {
++  const api = createDemoApi(demoStorage());
++  for (const file of fixture) await api.create(file.path, file.content);
++
++  // The adapter derives from every demo note (the seeded sample notes
++  // included), so the expected index is built over the same full listing.
++  const files: { path: string; content: string | null }[] = [];
++  for (const entry of await api.entries()) {
++    if (entry.kind !== "file") continue;
++    files.push({
++      path: entry.path,
++      content: (await api.note(entry.path)).content,
++    });
++  }
++  const expected = buildBacklinkIndex(files, settings);
++
++  for (const file of files) {
++    const fromDemo = await api.getBacklinks(file.path);
++    const want = expected.get(file.path) ?? { linked: [], unlinked: [] };
++    expect({ path: file.path, ...fromDemo }).toEqual({
++      path: file.path,
++      linked: want.linked,
++      unlinked: want.unlinked,
++    });
++  }
++
++  // The probe is worthless if the fixture produced no hits: both classes must
++  // be exercised on the duplicate-basename pair.
++  const beta = await api.getBacklinks("Notes/Beta.md");
++  const archived = await api.getBacklinks("Archive/Beta.md");
++  expect(beta.linked.length).toBeGreaterThan(0);
++  expect(beta.unlinked.length).toBeGreaterThan(0);
++  expect(archived.linked.length).toBeGreaterThan(0);
++  expect(archived.unlinked.length).toBeGreaterThan(0);
++
++  // Code, inline code and raw HTML never leak into hit contexts — proving the
++  // exclusion classes are active, not merely agreed upon.
++  const contexts = [
++    ...beta.linked,
++    ...beta.unlinked,
++    ...archived.linked,
++    ...archived.unlinked,
++  ].map((hit) => hit.context);
++  for (const hidden of ["Beta in a fence", "Beta in raw html", "`Beta` inside"]) {
++    expect(contexts.some((context) => context.includes(hidden))).toBe(false);
++  }
++
++  // Unknown valid path: an empty result, never an error.
++  expect(await api.getBacklinks("Notes/Nope.md")).toEqual({
++    linked: [],
++    unlinked: [],
++  });
++});
+diff --git a/tests/rename-rewrite.test.ts b/tests/rename-rewrite.test.ts
+new file mode 100644
+index 0000000..cd6da86
+--- /dev/null
++++ b/tests/rename-rewrite.test.ts
+@@ -0,0 +1,240 @@
++/**
++ * Task 10: rename/move link rewriting.
++ *
++ * Pins the rewrite contract: a link is rewritten only if it resolved to the
++ * renamed note BEFORE the move (Review Focus 3 — unresolved and ambiguous
++ * links are byte-identical), the new link text follows the vault's
++ * `newLinkFormat` while each link keeps its own written syntax, and every
++ * rewritten file changes bytes so its revision moves and a stale client write
++ * gets a clean 409 (Review Focus 4).
++ */
++import { afterEach, beforeEach, expect, test } from "vitest";
++import { dirname, join } from "node:path";
++import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { Store } from "../server/store.js";
++import { buildBacklinkIndex, rewriteLinks } from "../server/links.js";
++import type { WorkspaceLinkSettings } from "../shared/types.js";
++
++const SCRATCH = process.env.TMPDIR ?? tmpdir();
++
++const SHORT: WorkspaceLinkSettings = {
++  workspaceId: "x-canonical",
++  useMarkdownLinks: false,
++  newLinkFormat: "shortest",
++  source: "obsidian",
++  detail: "test fixture",
++};
++const RELATIVE: WorkspaceLinkSettings = { ...SHORT, newLinkFormat: "relative" };
++const ABSOLUTE: WorkspaceLinkSettings = { ...SHORT, newLinkFormat: "absolute" };
++
++let dataRoot: string;
++
++beforeEach(async () => {
++  dataRoot = await mkdtemp(join(SCRATCH, "rename-rewrite-"));
++});
++
++afterEach(async () => {
++  await rm(dataRoot, { recursive: true, force: true });
++});
++
++/** Temp vault on disk backed by a real `Store`, with the vault's own link settings. */
++async function seedVault(
++  files: Record<string, string>,
++  settings: Pick<WorkspaceLinkSettings, "useMarkdownLinks" | "newLinkFormat"> = SHORT,
++): Promise<Store> {
++  const vault = join(dataRoot, "vault");
++  await mkdir(join(vault, ".obsidian"), { recursive: true });
++  for (const [path, content] of Object.entries(files)) {
++    const target = join(vault, path);
++    await mkdir(dirname(target), { recursive: true });
++    await writeFile(target, content);
++  }
++  await writeFile(
++    join(vault, ".obsidian", "app.json"),
++    JSON.stringify({
++      useMarkdownLinks: settings.useMarkdownLinks,
++      newLinkFormat: settings.newLinkFormat,
++    }),
++  );
++  const store = new Store(dataRoot, { workspaceRoot: vault });
++  await store.init();
++  return store;
++}
++
++/* ------------------------------------------------------------------ *
++ * The brief's scenario: rename B.md -> Archive/Journal.md.
++ * ------------------------------------------------------------------ */
++
++test("rename re-points resolved links and leaves ambiguous/unresolved links byte-identical", async () => {
++  const store = await seedVault({
++    "A.md": "See [[B]] for the journal.\n",
++    "C/Notes.md": "[x](B.md)\n",
++    "D.md": "[[Notes]]\n\n[y](Notes.md)\n\n[[Nope]]\n",
++    "Old/Notes.md": "The old notes file.\n",
++    "B.md": "# Journal\n",
++  });
++  const beforeA = await store.read("A.md");
++  const beforeD = await store.read("D.md");
++  const beforeOld = await store.read("Old/Notes.md");
++  const beforeB = await store.read("B.md");
++
++  const result = await store.rename("B.md", "Archive/Journal.md", beforeB.revision);
++
++  // The rename response lists every other file whose links were rewritten.
++  expect(result.rewritten).toEqual(["A.md", "C/Notes.md"]);
++  expect(result.note).toMatchObject({
++    path: "Archive/Journal.md",
++    content: "# Journal\n",
++  });
++  // Revision is the content hash: the moved note's own bytes are unchanged.
++  expect(result.note.revision).toBe(beforeB.revision);
++
++  // Re-pointed per the vault's newLinkFormat (shortest-unique here).
++  expect((await store.read("A.md")).content).toBe("See [[Journal]] for the journal.\n");
++  expect((await store.read("C/Notes.md")).content).toBe("[x](Journal.md)\n");
++
++  // Ambiguous and unresolved links stay byte-identical (Review Focus 3).
++  const afterD = await store.read("D.md");
++  expect(afterD.content).toBe(beforeD.content);
++  expect(afterD.revision).toBe(beforeD.revision);
++  expect((await store.read("Old/Notes.md")).revision).toBe(beforeOld.revision);
++
++  // Rewritten files get new revisions, so a stale write is a clean 409
++  // (Review Focus 4).
++  expect((await store.read("A.md")).revision).not.toBe(beforeA.revision);
++  await expect(store.update("A.md", beforeA.revision, "stale")).rejects.toMatchObject({
++    status: 409,
++  });
++});
++
++test("newLinkFormat=relative re-points resolved links; source-relative non-resolutions stay untouched", async () => {
++  const store = await seedVault(
++    {
++      "A.md": "See [[B]].\n",
++      // `../B.md` resolves to the rename target; plain `B.md` means `C/B.md`
++      // under the relative format and never resolved to `B.md` at all.
++      "C/Notes.md": "[x](../B.md)\n[y](B.md)\n",
++      "B.md": "b\n",
++    },
++    RELATIVE,
++  );
++  const beforeB = await store.read("B.md");
++  const result = await store.rename("B.md", "Archive/Journal.md", beforeB.revision);
++  expect(result.rewritten).toEqual(["A.md", "C/Notes.md"]);
++  expect((await store.read("A.md")).content).toBe("See [[Archive/Journal]].\n");
++  expect((await store.read("C/Notes.md")).content).toBe(
++    "[x](../Archive/Journal.md)\n[y](B.md)\n",
++  );
++});
++
++test("newLinkFormat=absolute re-points with vault-root text per link", async () => {
++  const store = await seedVault(
++    {
++      "A.md": "See [[B]].\n",
++      "C/Notes.md": "[x](B.md)\n",
++      "B.md": "b\n",
++    },
++    ABSOLUTE,
++  );
++  const beforeB = await store.read("B.md");
++  const result = await store.rename("B.md", "Archive/Journal.md", beforeB.revision);
++  expect(result.rewritten).toEqual(["A.md", "C/Notes.md"]);
++  expect((await store.read("A.md")).content).toBe("See [[Archive/Journal]].\n");
++  expect((await store.read("C/Notes.md")).content).toBe(
++    "[x](Archive/Journal.md)\n",
++  );
++});
++
++test("rewrites touch only the target text: aliases, headings, embeds and note: links keep their shape", async () => {
++  const source = [
++    "[[B|alias]]",
++    "[[B#Heading]]",
++    "![[B]]",
++    "[n](note:B.md)",
++    "\\[[B]] stays",
++    "`[[B]]` stays",
++    "",
++  ].join("\n");
++  const store = await seedVault({ "A.md": source, "B.md": "b\n" });
++  const beforeB = await store.read("B.md");
++  const result = await store.rename("B.md", "Archive/Journal.md", beforeB.revision);
++  expect(result.rewritten).toEqual(["A.md"]);
++  expect((await store.read("A.md")).content).toBe(
++    [
++      "[[Journal|alias]]",
++      "[[Journal#Heading]]",
++      "![[Journal]]",
++      "[n](note:Archive%2FJournal.md)",
++      "\\[[B]] stays",
++      "`[[B]]` stays",
++      "",
++    ].join("\n"),
++  );
++});
++
++test("reference links rewrite the referenced definition once; unused definitions stay byte-identical", async () => {
++  const source = "See [a][ref] and [b][ref].\n\n[ref]: B.md\n\n[unused]: B.md\n";
++  const store = await seedVault({ "E.md": source, "B.md": "b\n" });
++  const beforeB = await store.read("B.md");
++  const result = await store.rename("B.md", "Archive/Journal.md", beforeB.revision);
++  // A definition is link machinery (Task 8 taxonomy): it is rewritten only
++  // when a reference resolves through it to the renamed note.
++  expect(result.rewritten).toEqual(["E.md"]);
++  expect((await store.read("E.md")).content).toBe(
++    "See [a][ref] and [b][ref].\n\n[ref]: Journal.md\n\n[unused]: B.md\n",
++  );
++});
++
++test("self-links inside the moved note follow the move", async () => {
++  const store = await seedVault(
++    {
++      "A.md": "x\n",
++      "B.md": "Self: [[B]] and [me](B.md)\n",
++    },
++    RELATIVE,
++  );
++  const beforeB = await store.read("B.md");
++  const result = await store.rename("B.md", "Archive/Journal.md", beforeB.revision);
++  // Relative text is computed from the note's NEW location, and the moved
++  // note is reported as `note`, never inside `rewritten`.
++  expect(result.rewritten).toEqual([]);
++  expect(result.note.content).toBe("Self: [[Journal]] and [me](Journal.md)\n");
++});
++
++test("a move that keeps link text identical churns no revisions", async () => {
++  const store = await seedVault({ "A.md": "See [[B]].\n", "B.md": "b\n" });
++  const beforeA = await store.read("A.md");
++  const beforeB = await store.read("B.md");
++  const result = await store.rename("B.md", "Archive/B.md", beforeB.revision);
++  // `[[B]]` still names the note uniquely after the move, so nothing changes.
++  expect(result.rewritten).toEqual([]);
++  expect((await store.read("A.md")).revision).toBe(beforeA.revision);
++  // And the link still follows the moved note.
++  const files = [
++    { path: "A.md", content: (await store.read("A.md")).content },
++    { path: "Archive/B.md", content: result.note.content },
++  ];
++  const index = buildBacklinkIndex(files, SHORT);
++  expect(index.get("Archive/B.md")?.linked.map((hit) => hit.source)).toEqual(["A.md"]);
++  // No rewrite means no revision churn: the pre-rename revision is still valid.
++  await expect(store.update("A.md", beforeA.revision, "still fresh")).resolves.toMatchObject(
++    { path: "A.md" },
++  );
++});
++
++test("unreadable notes keep their namespace: ambiguous links stay untouched", () => {
++  const rewrites = rewriteLinks(
++    [
++      { path: "Note.md", content: "[[B]] [[Dup]]\n" },
++      { path: "B.md", content: "b\n" },
++      { path: "Dup.md", content: "d\n" },
++      { path: "Old/Dup.md", content: null },
++    ],
++    "B.md",
++    "Archive/Journal.md",
++    SHORT,
++  );
++  // `[[Dup]]` is ambiguous even though one duplicate is unreadable.
++  expect(rewrites).toEqual([{ path: "Note.md", content: "[[Journal]] [[Dup]]\n" }]);
++});

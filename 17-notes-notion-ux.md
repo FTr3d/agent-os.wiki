@@ -45,6 +45,6 @@ Canvas, database views, raw-HTML rendering — deferred in `starter/docs/notes-d
 
 ## Evidence
 
-- Per-task briefs/reports and the full ledger: `starter/.superpowers/sdd/2026-12-08-notes-notion-ux/` (worktree-local, untracked).
+- Per-task briefs/reports, the full ledger and all 37 review diffs: recovered into this wiki at [notes-sdd/README.md](notes-sdd/README.md) (originals were worktree-local and untracked; recovery provenance documented there).
 - CI runs referenced by exact SHA in the ledger; PR #3 carries the summary.
 - Notion/Obsidian teardown that seeded the capability menu: `/opt/data/agent-os/session-reports/` (analysis artifact `notion-obsidian-analysis.md`).

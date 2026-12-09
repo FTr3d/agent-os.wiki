@@ -1,0 +1,83 @@
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 3cf3294..602a9a1 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -943,7 +943,12 @@ function PaneBody({
+             onEdited(next);
+           }}
+         />
+-      ) : showRegion && fileSource ? (
++      ) : /* One owner for document content in a focused pane: the persistent
++           * Markdown editor above belongs to the pane, but general files,
++           * limit cards and error cards are owned by the focused machinery
++           * (which holds the download/save/limit toolchain) and must never
++           * double with PaneBody's retained copies. */
++      showRegion && fileSource && !focused ? (
+         <textarea
+           className="markdown-editor text-file-editor"
+           aria-label="Text file editor"
+@@ -954,12 +959,12 @@ function PaneBody({
+             onEdited(e.target.value);
+           }}
+         />
+-      ) : showRegion && source?.kind === "info" ? (
++      ) : showRegion && source?.kind === "info" && !focused ? (
+         <div className="general-file" role="note">
+           <h3>{source.title}</h3>
+           <p>{source.detail}</p>
+         </div>
+-      ) : showRegion && source?.kind === "error" ? (
++      ) : showRegion && source?.kind === "error" && !focused ? (
+         <div className="pane-secondary-body" role="alert">
+           <p>{source.message}</p>
+         </div>
+diff --git a/tests/notes-panes.test.tsx b/tests/notes-panes.test.tsx
+index f7b2358..36bb2b7 100644
+--- a/tests/notes-panes.test.tsx
++++ b/tests/notes-panes.test.tsx
+@@ -733,4 +733,45 @@ describe("pane tree wiring", () => {
+     expect(undone).toBe(true);
+     expect(view.state.doc.toString()).toBe(h.contents["Beta.md"]);
+   });
++
++  it("a retained general file renders exactly one editor in the focused pane", async () => {
++    h.fileContents["Alpha.md"] = "Scoped Alpha body";
++    const user = userEvent.setup();
++    render(
++      <XWorkspace
++        reportDirty={() => {}}
++        requestedPath={null}
++        selectedWorkspaceId="ws-2"
++      />,
++    );
++    // Open the foreign workspace's Alpha.md through the general-file route,
++    // then split and wait for the background pane's retained file editor.
++    await openNote(user, "Alpha.md");
++    openSplitMenu();
++    await user.click(
++      await screen.findByRole("menuitem", { name: "Split right" }),
++    );
++    await within(paneEl("pane-1")).findByRole("textbox", {
++      name: "Text file editor",
++    });
++
++    // Focus the original pane: the focused machinery owns the file view, so
++    // the pane holds exactly one editor — never PaneBody's retained copy
++    // alongside the machinery's.
++    await user.click(screen.getAllByRole("tab", { name: "Alpha.md" })[0]);
++    await waitFor(() => {
++      expect(
++        within(paneEl("pane-1")).getAllByRole("textbox", {
++          name: "Text file editor",
++        }),
++      ).toHaveLength(1);
++    });
++    const editor = within(paneEl("pane-1")).getByRole("textbox", {
++      name: "Text file editor",
++    });
++    expect((editor as HTMLTextAreaElement).value).toBe("Scoped Alpha body");
++
++    // Workspace isolation is still intact: the scoped route is the reader.
++    expect(h.noteCalls).not.toContain("Alpha.md");
++  });
+ });

@@ -1,0 +1,1708 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index c8f0744..5605a8a 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -108,9 +108,9 @@ async function createUntitledNote(): Promise<Note> {
+  * Palette "Toggle preview": the Notes toolbar's Edit/Preview segmented
+  * control is the stable note-mode contract (tests already drive it by role
+  * and name), so the command activates it in place. No-op when no note is
+- * open.
++ * open. Exported for the command regression tests.
+  */
+-function toggleNotesPreview(): void {
++export function toggleNotesPreview(): void {
+   const group = document.querySelector('[role="group"][aria-label="Note mode"]');
+   if (!group) return;
+   const buttons = Array.from(group.querySelectorAll("button"));
+@@ -308,12 +308,14 @@ export default function App() {
+     };
+   }, []);
+   // App-wide palette shortcuts: Ctrl/Cmd+K opens commands, Ctrl/Cmd+O opens
+-  // the note quick switcher. They never fire under the login gate.
++  // the note quick switcher. The gate is evaluated before preventDefault so
++  // the login gate never swallows the browser's own key handling.
+   useEffect(
+     () =>
+-      installPaletteShortcuts((next) => {
+-        if (canMountRef.current) setPalette(next);
+-      }),
++      installPaletteShortcuts(
++        (next) => setPalette(next),
++        () => canMountRef.current,
++      ),
+     [],
+   );
+   useEffect(() => {
+diff --git a/src/components/CommandPalette.tsx b/src/components/CommandPalette.tsx
+index 32311f1..99fb7dd 100644
+--- a/src/components/CommandPalette.tsx
++++ b/src/components/CommandPalette.tsx
+@@ -1,8 +1,9 @@
+-import { useEffect, useMemo, useState } from "react";
++import { useEffect, useMemo, useRef, useState } from "react";
+ import type { WorkspaceFile } from "../../shared/types";
+ import { api } from "../api";
+ import { fuzzyScore } from "../lib/fuzzy";
+ import { useShellCommands, type ShellCommand } from "../navigation";
++import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+ 
+ export type PaletteMode = "commands" | "notes";
+ 
+@@ -38,11 +39,13 @@ function remember(item: PaletteItem): void {
+ 
+ /**
+  * App-wide open shortcuts: Ctrl/Cmd+K for commands, Ctrl/Cmd+O for the note
+- * quick switcher. The shell installs this; the palette itself owns Esc,
+- * arrows and Enter while open.
++ * quick switcher. `isEnabled` is consulted BEFORE preventDefault so a closed
++ * shell gate never swallows the browser's own handling of those keys. The
++ * palette itself owns Esc, arrows and Enter while open.
+  */
+ export function installPaletteShortcuts(
+   open: (mode: PaletteMode) => void,
++  isEnabled: () => boolean = () => true,
+ ): () => void {
+   const onKeyDown = (event: KeyboardEvent) => {
+     if (event.defaultPrevented) return;
+@@ -55,13 +58,11 @@ export function installPaletteShortcuts(
+       return;
+     }
+     const key = event.key.toLowerCase();
+-    if (key === "k") {
+-      event.preventDefault();
+-      open("commands");
+-    } else if (key === "o") {
+-      event.preventDefault();
+-      open("notes");
+-    }
++    const mode = key === "k" ? "commands" : key === "o" ? "notes" : null;
++    if (!mode) return;
++    if (!isEnabled()) return;
++    event.preventDefault();
++    open(mode);
+   };
+   window.addEventListener("keydown", onKeyDown);
+   return () => window.removeEventListener("keydown", onKeyDown);
+@@ -83,8 +84,9 @@ function rank(candidates: Candidate[], filter: string, recents: string[]) {
+       const recent = recents.indexOf(candidate.key);
+       return { candidate, score, recent };
+     })
+-    .filter((row): row is { candidate: Candidate; score: number; recent: number } =>
+-      row.score !== null,
++    .filter(
++      (row): row is { candidate: Candidate; score: number; recent: number } =>
++        row.score !== null,
+     );
+   rows.sort(
+     (a, b) =>
+@@ -105,11 +107,17 @@ function isMarkdownNote(file: WorkspaceFile): boolean {
+   );
+ }
+ 
++type NotesStatus = "idle" | "loading" | "ready" | "error";
++
+ /**
+  * One overlay, two modes: "commands" lists the registered shell commands,
+  * "notes" is the quick switcher over the canonical workspace file listing.
+  * A leading ">" in the input switches the listing to actions (the registered
+  * commands), matching the quick-open convention.
++ *
++ * The overlay is the shared radix dialog primitive (focus containment and
++ * focus return included); every surface color is a token reference, so the
++ * palette never hard-codes a color of its own.
+  */
+ export function CommandPalette({
+   open,
+@@ -124,10 +132,27 @@ export function CommandPalette({
+ }) {
+   const [query, setQuery] = useState("");
+   const [notes, setNotes] = useState<WorkspaceFile[]>([]);
+-  const [loading, setLoading] = useState(false);
++  const [notesStatus, setNotesStatus] = useState<NotesStatus>("idle");
+   const [loadError, setLoadError] = useState("");
+   const [active, setActive] = useState(0);
+   const commands = useShellCommands();
++  const inputRef = useRef<HTMLInputElement>(null);
++  const listRef = useRef<HTMLUListElement>(null);
++  const returnFocusRef = useRef<HTMLElement | null>(null);
++  const wasOpen = useRef(false);
++
++  // Opening drops any previous listing synchronously (before paint) so stale
++  // rows can never render or be picked while a refresh is unsettled.
++  if (open !== wasOpen.current) {
++    wasOpen.current = open;
++    if (open) {
++      setQuery("");
++      setActive(0);
++      setNotes([]);
++      setNotesStatus("loading");
++      setLoadError("");
++    }
++  }
+ 
+   useEffect(() => {
+     if (!open) return;
+@@ -138,7 +163,8 @@ export function CommandPalette({
+   useEffect(() => {
+     if (!open || mode !== "notes") return;
+     let live = true;
+-    setLoading(true);
++    setNotes([]);
++    setNotesStatus("loading");
+     setLoadError("");
+     (async () => {
+       try {
+@@ -148,12 +174,11 @@ export function CommandPalette({
+         const listing = await api.files(workspace.id);
+         if (!live) return;
+         setNotes(listing.filter(isMarkdownNote));
++        setNotesStatus("ready");
+       } catch (error) {
+-        if (live) {
+-          setLoadError((error as Error).message || "Could not load notes.");
+-        }
+-      } finally {
+-        if (live) setLoading(false);
++        if (!live) return;
++        setLoadError((error as Error).message || "Could not load notes.");
++        setNotesStatus("error");
+       }
+     })();
+     return () => {
+@@ -187,16 +212,38 @@ export function CommandPalette({
+       filter,
+       recentNotePaths,
+     );
+-    // eslint-disable-next-line react-hooks/exhaustive-deps -- open re-ranks on reopen so recents are picked up
++    // open re-ranks on reopen so recents are picked up
+   }, [showCommands, filter, commands, notes, open]);
+ 
+   useEffect(() => {
+     setActive(0);
+   }, [items]);
+ 
+-  const activeIndex = items.length === 0 ? -1 : Math.min(active, items.length - 1);
++  // Focus returns to the invoking control on close (the ConfirmDialog
++  // pattern: capture at open, restore on a settled tick).
++  useEffect(() => {
++    if (open) return;
++    const target = returnFocusRef.current;
++    returnFocusRef.current = null;
++    if (!target || !document.contains(target)) return;
++    const timer = window.setTimeout(() => target.focus(), 0);
++    return () => window.clearTimeout(timer);
++  }, [open]);
++
++  const activeIndex =
++    items.length === 0 ? -1 : Math.min(Math.max(active, 0), items.length - 1);
+ 
++  useEffect(() => {
++    if (activeIndex < 0) return;
++    const node = listRef.current?.querySelector<HTMLElement>(
++      `#palette-option-${activeIndex}`,
++    );
++    node?.scrollIntoView({ block: "nearest" });
++  }, [activeIndex]);
++
++  // Note rows stay unpickable until the listing request behind them settled.
+   function pick(item: PaletteItem) {
++    if (item.kind === "note" && notesStatus !== "ready") return;
+     remember(item);
+     onPick(item);
+   }
+@@ -204,7 +251,6 @@ export function CommandPalette({
+   function onKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+     if (event.key === "Escape") {
+       event.preventDefault();
+-      event.stopPropagation();
+       onClose();
+       return;
+     }
+@@ -227,76 +273,51 @@ export function CommandPalette({
+     }
+   }
+ 
+-  if (!open) return null;
+-
+   const dialogLabel = mode === "commands" ? "Command palette" : "Note switcher";
+-  const status = loading
+-    ? "Loading notes…"
+-    : loadError
+-      ? loadError
+-      : items.length === 0
+-        ? "No matches"
+-        : "";
++  const status = statusText(notesStatus, loadError, showCommands, items.length);
+ 
+   return (
+-    <div
+-      style={{
+-        position: "fixed",
+-        inset: 0,
+-        zIndex: 60,
+-        display: "flex",
+-        justifyContent: "center",
+-        alignItems: "flex-start",
+-        background: "rgba(0, 0, 0, 0.45)",
++    <Dialog
++      open={open}
++      onOpenChange={(next) => {
++        if (!next) onClose();
+       }}
+     >
+-      <div
+-        role="dialog"
+-        aria-modal="true"
++      <DialogContent
+         aria-label={dialogLabel}
+-        onKeyDown={onKeyDown}
+-        style={{
+-          marginTop: "12vh",
+-          width: "min(560px, 92vw)",
+-          background: "var(--raised)",
+-          border: "1px solid var(--border)",
+-          borderRadius: 12,
+-          boxShadow: "0 12px 40px rgba(0, 0, 0, 0.45)",
+-          overflow: "hidden",
++        showCloseButton={false}
++        className="top-[12vh] translate-y-0 gap-0 overflow-hidden p-0"
++        onOpenAutoFocus={(event) => {
++          returnFocusRef.current =
++            document.activeElement instanceof HTMLElement
++              ? document.activeElement
++              : null;
++          event.preventDefault();
++          inputRef.current?.focus();
+         }}
++        onKeyDown={onKeyDown}
+       >
++        <DialogTitle className="sr-only">{dialogLabel}</DialogTitle>
+         <input
+-          autoFocus
++          ref={inputRef}
+           aria-label="Palette search"
+           value={query}
+           placeholder={
+-            showCommands ? "Search commands…" : "Search notes… (type > for actions)"
++            showCommands
++              ? "Search commands…"
++              : "Search notes… (type > for actions)"
+           }
+           onChange={(event) => setQuery(event.target.value)}
+           aria-activedescendant={
+             activeIndex >= 0 ? `palette-option-${activeIndex}` : undefined
+           }
+-          style={{
+-            width: "100%",
+-            boxSizing: "border-box",
+-            padding: "12px 14px",
+-            fontSize: 14,
+-            color: "var(--text)",
+-            background: "var(--surface)",
+-            border: "none",
+-            borderBottom: "1px solid var(--border)",
+-          }}
++          className="w-full box-border border-b border-border bg-transparent px-4 py-3 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+         />
+         <ul
++          ref={listRef}
+           role="listbox"
+           aria-label={showCommands ? "Commands" : "Notes"}
+-          style={{
+-            listStyle: "none",
+-            margin: 0,
+-            padding: 4,
+-            maxHeight: 320,
+-            overflowY: "auto",
+-          }}
++          className="m-0 max-h-80 list-none overflow-y-auto p-1"
+         >
+           {items.map((candidate, index) => {
+             const item = candidate.item;
+@@ -309,30 +330,18 @@ export function CommandPalette({
+                 aria-selected={index === activeIndex}
+                 onClick={() => pick(item)}
+                 onMouseEnter={() => setActive(index)}
+-                style={{
+-                  display: "flex",
+-                  alignItems: "baseline",
+-                  gap: 8,
+-                  padding: "8px 12px",
+-                  borderRadius: 6,
+-                  cursor: "pointer",
+-                  fontSize: 13,
+-                  color: "var(--text)",
+-                  background:
+-                    index === activeIndex ? "var(--selected)" : "transparent",
+-                }}
++                className="flex cursor-pointer items-baseline gap-2 rounded-md px-3 py-2 text-sm text-foreground"
++                style={
++                  index === activeIndex
++                    ? { background: "var(--selected)" }
++                    : undefined
++                }
+               >
+-                <span
+-                  style={{
+-                    overflow: "hidden",
+-                    textOverflow: "ellipsis",
+-                    whiteSpace: "nowrap",
+-                  }}
+-                >
++                <span className="overflow-hidden text-ellipsis whitespace-nowrap">
+                   {candidate.label}
+                 </span>
+                 {candidate.hint && (
+-                  <span style={{ color: "var(--muted)", fontSize: 12 }}>
++                  <span className="text-xs text-muted-foreground">
+                     {candidate.hint}
+                   </span>
+                 )}
+@@ -343,30 +352,28 @@ export function CommandPalette({
+         {status && (
+           <p
+             role="status"
+-            style={{
+-              margin: 0,
+-              padding: "8px 14px",
+-              fontSize: 12,
+-              color: "var(--muted)",
+-            }}
++            className="m-0 border-t border-border px-4 py-2 text-xs text-muted-foreground"
+           >
+             {status}
+           </p>
+         )}
+         {!status && (
+-          <p
+-            style={{
+-              margin: 0,
+-              padding: "8px 14px",
+-              fontSize: 12,
+-              color: "var(--muted)",
+-              borderTop: "1px solid var(--border)",
+-            }}
+-          >
++          <p className="m-0 border-t border-border px-4 py-2 text-xs text-muted-foreground">
+             ↑↓ navigate · Enter open · Esc close
+           </p>
+         )}
+-      </div>
+-    </div>
++      </DialogContent>
++    </Dialog>
+   );
+ }
++
++function statusText(
++  notesStatus: NotesStatus,
++  loadError: string,
++  showCommands: boolean,
++  count: number,
++): string {
++  if (!showCommands && notesStatus === "loading") return "Loading notes…";
++  if (!showCommands && notesStatus === "error") return loadError;
++  return count === 0 ? "No matches" : "";
++}
+diff --git a/src/components/NotePreview.tsx b/src/components/NotePreview.tsx
+index 75ac3fe..c681b9d 100644
+--- a/src/components/NotePreview.tsx
++++ b/src/components/NotePreview.tsx
+@@ -3,6 +3,8 @@ import {
+   isValidElement,
+   useMemo,
+   type ComponentPropsWithoutRef,
++  type KeyboardEvent as ReactKeyboardEvent,
++  type MouseEvent as ReactMouseEvent,
+   type ReactNode,
+ } from "react";
+ import Markdown, { type Components } from "react-markdown";
+@@ -41,6 +43,15 @@ export type NotePreviewProps = {
+     src: string,
+     context: NotePreviewContext,
+   ) => string | null | undefined;
++  /**
++   * Create-note flow for unresolved wikilinks. When provided, clicking (or
++   * Enter/Space on) an unresolved wikilink asks "Create note?" and hands the
++   * target exactly as typed to this callback; without it the link stays a
++   * static span. The callback is handed the typed target — never the alias
++   * of `[[target|alias]]` — so the created note lands where the source's
++   * link already points.
++   */
++  onCreateNote?: (target: string) => void;
+ };
+ 
+ type MdNode = {
+@@ -60,6 +71,7 @@ type WikiOptions = {
+   currentPath?: string;
+   onOpenNote?: (path: string) => void;
+   resolveNotePath?: NotePreviewProps["resolveNotePath"];
++  onCreateNote?: NotePreviewProps["onCreateNote"];
+ };
+ 
+ const NOTE_SCHEME = "note:";
+@@ -486,6 +498,7 @@ function parseWikiInner(inner: string): {
+ 
+ function wikiLinkNode(
+   label: string,
++  target: string,
+   resolvedPath: string | null,
+   heading: string,
+   options: WikiOptions,
+@@ -512,6 +525,10 @@ function wikiLinkNode(
+     };
+   }
+   const unresolved = !resolvedPath;
++  // Unresolved wikilinks with a typed target become the "Create note?" prompt
++  // when the caller runs a create flow; the typed target rides along so the
++  // created note lands exactly where this link already points.
++  const creatable = unresolved && !!target && !!options.onCreateNote;
+   return {
+     type: "wikiLink",
+     children: [{ type: "text", value: label }],
+@@ -526,7 +543,19 @@ function wikiLinkNode(
+         ],
+         ...(unresolved ? { "data-unresolved": "true" } : {}),
+         ...(resolvedPath ? { "data-wikilink-path": resolvedPath } : {}),
+-        title: unresolved ? `Unresolved note: ${label}` : undefined,
++        ...(creatable
++          ? {
++              role: "button",
++              tabIndex: 0,
++              "aria-label": `Create note? ${label}`,
++              "data-wikilink-target": target,
++            }
++          : {}),
++        title: creatable
++          ? `Unresolved note: ${label} — Create note?`
++          : unresolved
++            ? `Unresolved note: ${label}`
++            : undefined,
+       },
+     },
+   };
+@@ -599,7 +628,7 @@ function splitTextNode(
+           ? candidate
+           : null;
+     }
+-    out.push(wikiLinkNode(parsed.label, resolved, parsed.heading, options));
++    out.push(wikiLinkNode(parsed.label, target, resolved, parsed.heading, options));
+     cursor = close + 2;
+     emitted = cursor;
+   }
+@@ -871,10 +900,14 @@ export function NotePreview({
+   onOpenNote,
+   resolveNotePath,
+   resolveAssetUrl,
++  onCreateNote,
+ }: NotePreviewProps) {
+   const remarkPlugins = useMemo(
+-    () => [remarkGfm, remarkWikiLinks({ currentPath, onOpenNote, resolveNotePath })],
+-    [currentPath, onOpenNote, resolveNotePath],
++    () => [
++      remarkGfm,
++      remarkWikiLinks({ currentPath, onOpenNote, resolveNotePath, onCreateNote }),
++    ],
++    [currentPath, onOpenNote, resolveNotePath, onCreateNote],
+   );
+ 
+   const components = useMemo<Components>(
+@@ -900,10 +933,32 @@ export function NotePreview({
+     [currentPath, onOpenNote, resolveAssetUrl, resolveNotePath],
+   );
+ 
++  /**
++   * One delegated activation path for the "Create note?" prompt rendered on
++   * unresolved wikilinks: pointer click, Enter and Space all hand the target
++   * exactly as typed to the create flow. Delegation keeps the rendered
++   * markdown untouched — the prompt is attributes on the existing span.
++   */
++  function activateCreatePrompt(
++    event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLDivElement>,
++  ) {
++    if (!onCreateNote) return;
++    if ("key" in event && event.key !== "Enter" && event.key !== " ") return;
++    const element = (event.target as HTMLElement | null)?.closest?.(
++      '[data-unresolved="true"][data-wikilink-target]',
++    );
++    const target = element?.getAttribute("data-wikilink-target");
++    if (!target) return;
++    event.preventDefault();
++    onCreateNote(target);
++  }
++
+   return (
+     <div
+       className="note-preview note-preview--rich"
+       data-testid="note-preview"
++      onClick={activateCreatePrompt}
++      onKeyDown={activateCreatePrompt}
+     >
+       <Markdown
+         remarkPlugins={remarkPlugins}
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index a78fbc7..7e1be3e 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -1727,6 +1727,33 @@ export function XWorkspace({
+     });
+   }
+ 
++  /**
++   * Create-on-link: an unresolved wikilink in the preview asks "Create
++   * note?" and reuses this surface's create-note form, pre-filled with the
++   * target exactly as typed. Submitting creates the note at that path (the
++   * existing `submit()` flow) and navigates to it — so the clicked wikilink,
++   * the new note's backlink, already points at it and the source text needs
++   * no rewrite.
++   */
++  function createFromLink(target: string) {
++    if (foreignWorkspace || foreignWorkspaceNow()) return;
++    const name = target.trim();
++    if (!name) return;
++    if (
++      typeof document !== "undefined" &&
++      document.activeElement instanceof HTMLElement
++    ) {
++      mobileReturnFocusRef.current = document.activeElement;
++    }
++    guardThen(() => {
++      setForm("note");
++      setPath(MARKDOWN_PATH.test(name) ? name : `${name}.md`);
++      setError("");
++      setMessage("");
++      setMobilePane("editor");
++    });
++  }
++
+   function returnToFiles() {
+     setForm(null);
+     setMobilePane("files");
+@@ -2920,6 +2947,7 @@ export function XWorkspace({
+                   content={draft}
+                   currentPath={note.path}
+                   onOpenNote={requestOpen}
++                  onCreateNote={createFromLink}
+                   resolveNotePath={(target, context) =>
+                     resolveObsidianNotePath(
+                       target,
+@@ -2935,6 +2963,10 @@ export function XWorkspace({
+               <NoteEditor
+                 value={draft}
+                 currentPath={note.path}
++                noteNames={notePaths}
++                linkSettings={
++                  linkSettingsStatus === "ready" ? linkSettings : null
++                }
+                 onChange={(next) => {
+                   setDraft(next);
+                   setMessage("");
+diff --git a/src/components/notes/NoteEditor.tsx b/src/components/notes/NoteEditor.tsx
+index 2672235..a484478 100644
+--- a/src/components/notes/NoteEditor.tsx
++++ b/src/components/notes/NoteEditor.tsx
+@@ -19,6 +19,7 @@ import {
+   noteDecorations,
+   type NoteDecorationConfig,
+ } from "./decorations";
++import { wikilinkSource } from "./wikilinkComplete";
+ import SlashMenu from "./SlashMenu";
+ import {
+   applySlash,
+@@ -131,6 +132,13 @@ export function noteExtensions(): Extension[] {
+     bracketMatching(),
+     closeBrackets(),
+     autocompletion(),
++    // `[[` note-name completion (wikilinkComplete.ts), riding the default
++    // autocompletion config through language data. It coexists with the
++    // slash menu's `Prec.highest` keymap below: those handlers return false
++    // whenever their menu is closed, so Enter/Escape/arrows reach
++    // `completionKeymap` unchanged while a wikilink completion is open, and
++    // the two triggers (`[[` vs `/` after whitespace) never overlap.
++    EditorState.languageData.of(() => [{ autocomplete: wikilinkSource }]),
+     // Slash menu at the caret (slash.ts): "/" at an empty line or after
+     // whitespace opens the block menu; arrows/Enter/Escape drive it while it
+     // is open and defer to ordinary editing when it is closed. The React
+diff --git a/src/components/notes/wikilinkComplete.ts b/src/components/notes/wikilinkComplete.ts
+new file mode 100644
+index 0000000..00ef049
+--- /dev/null
++++ b/src/components/notes/wikilinkComplete.ts
+@@ -0,0 +1,283 @@
++import {
++  pickedCompletion,
++  type Completion,
++  type CompletionContext,
++  type CompletionResult,
++} from "@codemirror/autocomplete";
++import type { EditorView } from "@codemirror/view";
++import type { WorkspaceLinkSettings } from "../../../shared/types";
++import { isSafeNotePath } from "../../navigation";
++import { noteDecorationContext } from "./decorations";
++
++/**
++ * `[[` note-name completion and link production for the note editor.
++ *
++ * `wikilinkSource` is a CodeMirror `autocompletion` source mounted by
++ * `noteExtensions()` (NoteEditor.tsx) through language data. It activates
++ * after an unescaped `[[` trigger and completes from the workspace's actual
++ * note list — the same listing the tree uses, carried in the
++ * `noteDecorationContext` facet together with the vault's link settings and
++ * the current note path. Matching is fuzzy on the note's basename and its
++ * workspace-relative path; the label is the basename, or the relative path
++ * when the basename is duplicated so the options can be told apart.
++ *
++ * `insertLink` is the producer half of the documented `linkFor` rules
++ * (NotePreview.tsx's resolution contract): `[[Name]]` or `[Name](path)` per
++ * `useMarkdownLinks`/`newLinkFormat`, with shortest-unique text when the
++ * basename is not unique. Everything here is pure except the completion's
++ * `apply`, which performs one editor transaction.
++ */
++
++export type LinkWriteSettings = {
++  useMarkdownLinks: boolean;
++  newLinkFormat: "shortest" | "relative" | "absolute";
++};
++
++/** `WorkspaceLinkSettings` is structurally this shape plus provenance. */
++export type LinkSettingsLike =
++  | LinkWriteSettings
++  | Pick<WorkspaceLinkSettings, "useMarkdownLinks" | "newLinkFormat">
++  | null
++  | undefined;
++
++const NOTE_EXTENSION = /\.(md|markdown)$/i;
++
++/**
++ * Documented fallback while the vault's settings are still unknown: the
++ * server assumes shortest wikilinks for a missing `.obsidian/app.json`, so a
++ * pick during the brief loading window writes the same default rather than
++ * nothing.
++ */
++const DEFAULT_WRITE: LinkWriteSettings = {
++  useMarkdownLinks: false,
++  newLinkFormat: "shortest",
++};
++
++function stripNoteExt(path: string): string {
++  return path.replace(NOTE_EXTENSION, "");
++}
++
++function noteBasename(path: string): string {
++  return stripNoteExt(path).split("/").pop() ?? "";
++}
++
++/**
++ * The shortest path suffix naming exactly one note — a behavior-identical
++ * mirror of `shortestUnique` in `server/links.ts` (the producer and the
++ * server must agree on every link they emit).
++ */
++export function shortestUnique(
++  target: string,
++  notes: readonly string[],
++): string {
++  const cleaned = stripNoteExt(target);
++  const base = noteBasename(cleaned);
++  const sameName = notes
++    .map(stripNoteExt)
++    .filter((note) => noteBasename(note) === base);
++  if (sameName.length <= 1) return base;
++  const parts = cleaned.split("/");
++  for (let take = 2; take <= parts.length; take++) {
++    const candidate = parts.slice(-take).join("/");
++    const matches = sameName.filter(
++      (note) => note === candidate || note.endsWith("/" + candidate),
++    );
++    if (matches.length === 1) return candidate;
++  }
++  return cleaned;
++}
++
++/** Source-relative path text, `..` at the root boundary included. */
++function relativeText(from: string, target: string): string {
++  const fromParts = stripNoteExt(from).split("/").slice(0, -1);
++  const toParts = target.split("/");
++  const toDirs = toParts.slice(0, -1);
++  let common = 0;
++  while (
++    common < fromParts.length &&
++    common < toDirs.length &&
++    fromParts[common] === toDirs[common]
++  ) {
++    common += 1;
++  }
++  const up = fromParts.length - common;
++  return [...Array<string>(up).fill(".."), ...toParts.slice(common)].join("/");
++}
++
++/** `linkFor`'s Markdown destination: `.md`, %20 spaces, `<…>` when needed. */
++function markdownHref(text: string): string {
++  return /[\s()]/.test(text)
++    ? `<${text.replace(/ /g, "%20")}.md>`
++    : `${text}.md`;
++}
++
++/**
++ * Emit the link for a note, mirroring `linkFor` (server/links.ts) and the
++ * resolution contract in NotePreview.tsx so the emitted link always reads
++ * back as the same note.
++ *
++ * `name` is the note's workspace-relative path (with or without the `.md`
++ * suffix) or a link text the caller already chose. A bare name is resolved
++ * against `notes` when one is given — the emitted link is then always backed
++ * by a real path and stays path-qualified when the basename is duplicated
++ * (`[Plan](Alpha/Plan.md)`, never an ambiguous `Plan.md`). `from` is the
++ * workspace-relative path of the note being written to, needed only by the
++ * `relative` format.
++ */
++export function insertLink(
++  name: string,
++  settings: LinkSettingsLike,
++  notes: readonly string[] = [],
++  from?: string,
++): string {
++  const write: LinkWriteSettings = settings ?? DEFAULT_WRITE;
++  let target = stripNoteExt(name.trim());
++  if (!target) return "";
++  if (notes.length && !target.includes("/")) {
++    const candidates = notes
++      .filter((note) => isSafeNotePath(note))
++      .map(stripNoteExt)
++      .filter((note) => noteBasename(note) === target);
++    if (candidates.length > 0) target = candidates[0];
++  }
++  let text: string;
++  if (write.newLinkFormat === "absolute") {
++    text = target;
++  } else if (write.newLinkFormat === "relative" && from) {
++    text = relativeText(from, target) || noteBasename(target);
++  } else {
++    text = notes.length ? shortestUnique(target, notes) : target;
++  }
++  if (!text) text = noteBasename(target);
++  return write.useMarkdownLinks
++    ? `[${noteBasename(text)}](${markdownHref(text)})`
++    : `[[${text}]]`;
++}
++
++/**
++ * Scores, best first (the local matcher pattern shared with slash.ts and
++ * deliberately separate from the command palette's `src/lib/fuzzy.ts`):
++ * exact (1000) > prefix (800) > word-prefix (600) > subsequence (300), each
++ * biased toward shorter texts and earlier matches. `null` = no match.
++ */
++function fuzzyScore(query: string, text: string): number | null {
++  const q = query.toLowerCase();
++  const t = text.toLowerCase();
++  if (!q) return 0;
++  if (t === q) return 1000;
++  if (t.startsWith(q)) return 800 - t.length;
++  for (const word of t.split(/[^a-z0-9#]+/)) {
++    if (word.startsWith(q)) return 600 - t.length;
++  }
++  let scan = 0;
++  let gaps = 0;
++  let first = -1;
++  let prev = -1;
++  for (const char of q) {
++    const at = t.indexOf(char, scan);
++    if (at < 0) return null;
++    if (first < 0) first = at;
++    else gaps += at - prev - 1;
++    prev = at;
++    scan = at + 1;
++  }
++  return 300 - gaps * 2 - Math.min(first, 20) * 2 - t.length;
++}
++
++/** The `[[…` trigger before the caret: query text and its document span. */
++const WIKILINK_QUERY = /\[\[([^\[\]\]|]*)$/;
++const MAX_QUERY = 256;
++
++export type WikilinkTrigger = { query: string; from: number; to: number };
++
++export function wikilinkTriggerAt(
++  state: CompletionContext["state"],
++  pos: number,
++): WikilinkTrigger | null {
++  const line = state.doc.lineAt(pos);
++  const before = line.text.slice(0, pos - line.from);
++  const match = WIKILINK_QUERY.exec(before);
++  if (!match) return null;
++  const query = match[1];
++  if (query.length > MAX_QUERY) return null;
++  return { query, from: pos - query.length, to: pos };
++}
++
++type NoteOption = {
++  path: string;
++  label: string;
++  score: number;
++};
++
++/** Label = basename; the relative path when the basename is duplicated. */
++function labelFor(path: string, notes: readonly string[]): string {
++  const base = noteBasename(path);
++  const duplicated = notes.some(
++    (other) => other !== path && noteBasename(other) === base,
++  );
++  return duplicated ? stripNoteExt(path) : base;
++}
++
++function noteOptions(
++  query: string,
++  notes: readonly string[],
++): NoteOption[] {
++  const seen = new Set<string>();
++  const options: NoteOption[] = [];
++  for (const note of notes) {
++    if (!isSafeNotePath(note) || !NOTE_EXTENSION.test(note)) continue;
++    const path = stripNoteExt(note);
++    if (seen.has(path)) continue;
++    seen.add(path);
++    const base = noteBasename(path);
++    const pathScore = fuzzyScore(query, path);
++    const baseScore = fuzzyScore(query, base);
++    const score =
++      pathScore === null
++        ? baseScore
++        : baseScore === null
++          ? pathScore
++          : Math.max(pathScore, baseScore);
++    if (score === null) continue;
++    options.push({ path, label: labelFor(note, notes), score });
++  }
++  // Best score first; the note's own path breaks ties.
++  options.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
++  return options;
++}
++
++/**
++ * CM6 autocompletion source for `[[note` triggers. Options carry an `apply`
++ * that replaces the whole `[[query` span with the finished link — a wikilink
++ * or a Markdown link per the vault's settings — and consumes one auto-closed
++ * `]]` immediately after the caret (closeBrackets pairs `[`).
++ */
++export function wikilinkSource(
++  context: CompletionContext,
++): CompletionResult | null {
++  const trigger = wikilinkTriggerAt(context.state, context.pos);
++  if (!trigger) return null;
++  const config = context.state.facet(noteDecorationContext);
++  const notes = config.notes ?? [];
++  const settings = config.linkSettings ?? DEFAULT_WRITE;
++  const options: Completion[] = noteOptions(trigger.query, notes).map(
++    (option) => ({
++      label: option.label,
++      detail:
++        option.path === option.label ? undefined : option.path,
++      type: "text",
++      apply: (view: EditorView, completion: Completion, from: number, to: number) => {
++        const link = insertLink(option.path, settings, notes, config.currentPath);
++        const end =
++          view.state.sliceDoc(to, to + 2) === "]]" ? to + 2 : to;
++        view.dispatch({
++          changes: { from: from - 2, to: end, insert: link },
++          selection: { anchor: from - 2 + link.length },
++          annotations: pickedCompletion.of(completion),
++        });
++      },
++    }),
++  );
++  if (!options.length) return null;
++  return { from: trigger.from, to: trigger.to, options, filter: false };
++}
+diff --git a/tests/command-palette.test.tsx b/tests/command-palette.test.tsx
+index 4397c54..c57b2b2 100644
+--- a/tests/command-palette.test.tsx
++++ b/tests/command-palette.test.tsx
+@@ -1,18 +1,68 @@
+ // @vitest-environment jsdom
+ import React from "react";
+ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+-import { cleanup, render, screen, waitFor } from "@testing-library/react";
++import {
++  act,
++  cleanup,
++  render,
++  screen,
++  waitFor,
++  within,
++} from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
+ 
+-const { workspace, files } = vi.hoisted(() => ({
++(
++  globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
++).IS_REACT_ACT_ENVIRONMENT = true;
++
++const {
++  workspace,
++  files,
++  authStatus,
++  tasks,
++  entries,
++  proposals,
++  sources,
++  daily,
++  create,
++} = vi.hoisted(() => ({
+   workspace: vi.fn(),
+   files: vi.fn(),
++  authStatus: vi.fn(),
++  tasks: vi.fn(),
++  entries: vi.fn(),
++  proposals: vi.fn(),
++  sources: vi.fn(),
++  daily: vi.fn(),
++  create: vi.fn(),
+ }));
+ 
+-vi.mock("../src/api", () => ({
+-  api: { workspace, files },
+-  isDemo: false,
+-}));
++vi.mock("../src/api", () => {
++  class ApiError extends Error {
++    status: number;
++    data?: unknown;
++    constructor(status: number, message: string, data?: unknown) {
++      super(message);
++      this.status = status;
++      this.data = data;
++    }
++  }
++  return {
++    api: {
++      workspace,
++      files,
++      authStatus,
++      tasks,
++      entries,
++      proposals,
++      sources,
++      daily,
++      create,
++    },
++    isDemo: false,
++    ApiError,
++  };
++});
+ 
+ import { fuzzyScore } from "../src/lib/fuzzy";
+ import {
+@@ -21,10 +71,8 @@ import {
+   resetPaletteSession,
+   type PaletteItem,
+ } from "../src/components/CommandPalette";
+-import {
+-  registerShellCommand,
+-  resetShellCommands,
+-} from "../src/navigation";
++import { registerShellCommand, resetShellCommands } from "../src/navigation";
++import App, { toggleNotesPreview } from "../src/App";
+ 
+ function noteFile(path: string) {
+   return {
+@@ -36,28 +84,84 @@ function noteFile(path: string) {
+   };
+ }
+ 
++/** The Notes toolbar note-mode control contract (owned by XWorkspace). */
++function mountNotesToolbar(): HTMLDivElement {
++  const toolbar = document.createElement("div");
++  toolbar.innerHTML =
++    '<div role="group" aria-label="Note mode">' +
++    '<button aria-pressed="true">Edit</button>' +
++    '<button aria-pressed="false">Preview</button>' +
++    '<button aria-pressed="false">History</button>' +
++    "</div>";
++  // Mirror the real segmented control: pressing Edit/Preview moves the
++  // aria-pressed state exactly as XWorkspace's toolbar does.
++  const buttons = Array.from(toolbar.querySelectorAll("button"));
++  const press = (target: HTMLButtonElement) => {
++    buttons[0].setAttribute("aria-pressed", String(target === buttons[0]));
++    buttons[1].setAttribute("aria-pressed", String(target === buttons[1]));
++  };
++  buttons[0].addEventListener("click", () => press(buttons[0]));
++  buttons[1].addEventListener("click", () => press(buttons[1]));
++  document.body.appendChild(toolbar);
++  return toolbar;
++}
++
+ beforeEach(() => {
+   resetPaletteSession();
+   resetShellCommands();
++  window.history.replaceState({}, "", "/");
+   workspace.mockResolvedValue({
+     id: "ws1",
+     name: "Vault",
+     root: "/vault",
+     excludes: [],
+     dailyPattern: "Daily/YYYY-MM-DD.md",
++    dailyPath: "Daily/2026-12-08.md",
+   });
+   files.mockResolvedValue([
+     noteFile("axb.md"),
+     noteFile("zzz.md"),
+     noteFile("ab.md"),
+-    { path: "src/notes.ts", kind: "text", revision: "rev", size: 5, mediaType: "text/plain" },
+-    { path: "assets/logo.png", kind: "binary", revision: "rev", size: 5, mediaType: "image/png" },
++    {
++      path: "src/notes.ts",
++      kind: "text",
++      revision: "rev",
++      size: 5,
++      mediaType: "text/plain",
++    },
++    {
++      path: "assets/logo.png",
++      kind: "binary",
++      revision: "rev",
++      size: 5,
++      mediaType: "image/png",
++    },
+   ]);
++  authStatus.mockResolvedValue({
++    required: false,
++    authenticated: true,
++    user: null,
++  });
++  tasks.mockResolvedValue([]);
++  entries.mockResolvedValue([]);
++  proposals.mockResolvedValue([]);
++  sources.mockResolvedValue([]);
++  daily.mockResolvedValue({
++    path: "Daily/2026-12-08.md",
++    content: "",
++    revision: "rev",
++  });
++  create.mockResolvedValue({
++    path: "Untitled.md",
++    content: "",
++    revision: "rev",
++  });
+ });
+ 
+ afterEach(() => {
+   cleanup();
+   vi.resetAllMocks();
++  vi.restoreAllMocks();
+ });
+ 
+ describe("fuzzyScore", () => {
+@@ -192,6 +296,104 @@ describe("CommandPalette", () => {
+       .map((option) => option.getAttribute("aria-label"));
+     expect(labels).toEqual(["b.md", "a.md"]);
+   });
++
++  test("arrow navigation scrolls the active option into view", async () => {
++    render(
++      <CommandPalette open mode="notes" onClose={() => {}} onPick={() => {}} />,
++    );
++    await screen.findByRole("option", { name: "zzz.md" });
++    const spy = vi.spyOn(Element.prototype, "scrollIntoView");
++    const user = userEvent.setup();
++    await user.click(screen.getByRole("textbox"));
++    await user.keyboard("{ArrowDown}");
++    expect(spy).toHaveBeenCalledWith({ block: "nearest" });
++    const target = spy.mock.instances[0] as Element;
++    expect(target.getAttribute("role")).toBe("option");
++  });
++
++  test("failed reopen clears stale options and Enter emits nothing", async () => {
++    const onPick = vi.fn();
++    function Harness() {
++      const [open, setOpen] = React.useState(true);
++      return (
++        <div>
++          <button onClick={() => setOpen(true)}>Reopen the palette</button>
++          <CommandPalette
++            open={open}
++            mode="notes"
++            onClose={() => setOpen(false)}
++            onPick={onPick}
++          />
++        </div>
++      );
++    }
++    render(<Harness />);
++    await screen.findByRole("option", { name: "zzz.md" });
++    const user = userEvent.setup();
++
++    // Close, then reopen onto a listing that fails: the stale rows from the
++    // earlier successful fetch must be gone and nothing pickable.
++    await user.keyboard("{Escape}");
++    await waitFor(() =>
++      expect(screen.queryByRole("dialog", { name: "Note switcher" })).toBeNull(),
++    );
++    files.mockRejectedValue(new Error("listing down"));
++    await user.click(screen.getByRole("button", { name: "Reopen the palette" }));
++    await screen.findByText("listing down");
++    expect(screen.queryByRole("option")).toBeNull();
++    await user.click(screen.getByRole("textbox"));
++    await user.keyboard("{Enter}");
++    expect(onPick).not.toHaveBeenCalled();
++
++    // A reopen still in flight shows no stale options either.
++    await user.keyboard("{Escape}");
++    await waitFor(() =>
++      expect(screen.queryByRole("dialog", { name: "Note switcher" })).toBeNull(),
++    );
++    files.mockReturnValue(new Promise(() => {}));
++    await user.click(screen.getByRole("button", { name: "Reopen the palette" }));
++    await screen.findByText("Loading notes…");
++    expect(screen.queryByRole("option")).toBeNull();
++    await user.click(screen.getByRole("textbox"));
++    await user.keyboard("{Enter}");
++    expect(onPick).not.toHaveBeenCalled();
++  });
++
++  test("contains focus while open and restores it to the opener on close", async () => {
++    function Harness() {
++      const [open, setOpen] = React.useState(false);
++      return (
++        <div>
++          <button onClick={() => setOpen(true)}>Open the palette</button>
++          <button>Outside control</button>
++          <CommandPalette
++            open={open}
++            mode="notes"
++            onClose={() => setOpen(false)}
++            onPick={() => {}}
++          />
++        </div>
++      );
++    }
++    render(<Harness />);
++    const user = userEvent.setup();
++    const opener = screen.getByRole("button", { name: "Open the palette" });
++    await user.click(opener);
++    const input = await screen.findByRole("textbox");
++    await waitFor(() => expect(document.activeElement).toBe(input));
++    // Tab is contained by the modal while the palette is open.
++    await user.tab();
++    await user.tab();
++    const dialog = screen.getByRole("dialog", { name: "Note switcher" });
++    expect(dialog.contains(document.activeElement)).toBe(true);
++    await user.keyboard("{Escape}");
++    await waitFor(() =>
++      expect(
++        screen.queryByRole("dialog", { name: "Note switcher" }),
++      ).toBeNull(),
++    );
++    await waitFor(() => expect(document.activeElement).toBe(opener));
++  });
+ });
+ 
+ describe("installPaletteShortcuts", () => {
+@@ -216,4 +418,103 @@ describe("installPaletteShortcuts", () => {
+     );
+     expect(open).toHaveBeenCalledTimes(2);
+   });
++
++  test("a closed gate swallows nothing: no preventDefault and no open", () => {
++    const open = vi.fn();
++    const gated = installPaletteShortcuts(open, () => false);
++    const blocked = new KeyboardEvent("keydown", {
++      key: "o",
++      ctrlKey: true,
++      cancelable: true,
++    });
++    window.dispatchEvent(blocked);
++    expect(blocked.defaultPrevented).toBe(false);
++    expect(open).not.toHaveBeenCalled();
++    gated();
++    const stop = installPaletteShortcuts(open, () => true);
++    const allowed = new KeyboardEvent("keydown", {
++      key: "o",
++      ctrlKey: true,
++      cancelable: true,
++    });
++    window.dispatchEvent(allowed);
++    expect(allowed.defaultPrevented).toBe(true);
++    expect(open).toHaveBeenCalledWith("notes");
++    stop();
++  });
+ });
++
++describe("App palette wiring", () => {
++  test("registers the Notes commands and Toggle preview runs through the palette", async () => {
++    const toolbar = mountNotesToolbar();
++    try {
++      render(<App />);
++      await screen.findByRole("button", { name: "Notes" });
++      const user = userEvent.setup();
++      await user.keyboard("{Control>}k{/Control}");
++      const dialog = await screen.findByRole("dialog", {
++        name: "Command palette",
++      });
++      expect(
++        await within(dialog).findByRole("option", { name: "Open daily note" }),
++      ).toBeTruthy();
++      expect(
++        within(dialog).getByRole("option", { name: "New note" }),
++      ).toBeTruthy();
++      expect(
++        within(dialog).getByRole("option", { name: "Toggle preview" }),
++      ).toBeTruthy();
++      await user.type(within(dialog).getByRole("textbox"), "toggle");
++      await user.keyboard("{Enter}");
++      const buttons = toolbar.querySelectorAll("button");
++      await waitFor(() =>
++        expect(buttons[1].getAttribute("aria-pressed")).toBe("true"),
++      );
++    } finally {
++      toolbar.remove();
++    }
++  });
++
++  test("gate-closed + Cmd+O is not swallowed and no palette opens", async () => {
++    authStatus.mockResolvedValue({
++      required: true,
++      authenticated: false,
++      user: null,
++    });
++    render(<App />);
++    await screen.findByLabelText("Password");
++    const event = new KeyboardEvent("keydown", {
++      key: "o",
++      metaKey: true,
++      cancelable: true,
++      bubbles: true,
++    });
++    act(() => {
++      window.dispatchEvent(event);
++    });
++    expect(event.defaultPrevented).toBe(false);
++    expect(screen.queryByRole("dialog", { name: "Note switcher" })).toBeNull();
++    expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
++  });
++
++  test("toggleNotesPreview flips the note-mode control both ways", () => {
++    // No toolbar mounted: the command is a safe no-op.
++    toggleNotesPreview();
++    const toolbar = mountNotesToolbar();
++    try {
++      const buttons = toolbar.querySelectorAll("button");
++      toggleNotesPreview();
++      expect(buttons[1].getAttribute("aria-pressed")).toBe("true");
++      expect(buttons[0].getAttribute("aria-pressed")).toBe("false");
++      toggleNotesPreview();
++      expect(buttons[0].getAttribute("aria-pressed")).toBe("true");
++      expect(buttons[1].getAttribute("aria-pressed")).toBe("false");
++    } finally {
++      toolbar.remove();
++    }
++  });
++});
++
++// Type-level check that the pick union stays discriminated.
++const _pickShape: PaletteItem = { kind: "note", path: "x.md" };
++void _pickShape;
+diff --git a/tests/note-wikilink.test.tsx b/tests/note-wikilink.test.tsx
+new file mode 100644
+index 0000000..224b5f8
+--- /dev/null
++++ b/tests/note-wikilink.test.tsx
+@@ -0,0 +1,400 @@
++// @vitest-environment jsdom
++import React from "react";
++import { afterEach, describe, expect, test, vi } from "vitest";
++import {
++  cleanup,
++  fireEvent,
++  render,
++  screen,
++  waitFor,
++} from "@testing-library/react";
++import { EditorSelection, EditorState } from "@codemirror/state";
++import { CompletionContext, type CompletionSource } from "@codemirror/autocomplete";
++import { EditorView } from "@codemirror/view";
++import { insertLink, wikilinkSource } from "../src/components/notes/wikilinkComplete";
++import {
++  noteDecorationContext,
++  type NoteDecorationConfig,
++} from "../src/components/notes/decorations";
++import NoteEditor from "../src/components/notes/NoteEditor";
++import NotePreview, { resolveObsidianNotePath } from "../src/components/NotePreview";
++
++/* ------------------------------------------------------------------ *
++ * Fake `src/api` for the XWorkspace create-on-link flow (same pattern
++ * as tests/history-wiring.test.tsx): the module-level `api` is what the
++ * Notes surface talks to.
++ * ------------------------------------------------------------------ */
++const h = vi.hoisted(() => ({
++  noteContents: {} as Record<string, string>,
++  createCalls: [] as { path: string; content: string }[],
++}));
++
++vi.mock("../src/api", () => {
++  const encoder = new TextEncoder();
++  const readNote = async (path: string) => ({
++    path,
++    content: h.noteContents[path] ?? "",
++    revision: `rev-${path}`,
++  });
++  const api = {
++    entries: async () =>
++      Object.keys(h.noteContents).map((path) => ({ path, kind: "file" as const })),
++    trashList: async () => [],
++    workspace: async () => ({
++      id: "x-canonical",
++      name: "Studio",
++      root: "/workspace",
++      excludes: [],
++      dailyPattern: "Daily/YYYY-MM-DD.md",
++    }),
++    linkSettings: async () => ({
++      workspaceId: "x-canonical",
++      useMarkdownLinks: false,
++      newLinkFormat: "shortest" as const,
++      source: "obsidian" as const,
++      detail: "Read from the workspace .obsidian/app.json settings.",
++    }),
++    filesPage: async () => ({ files: [], nextCursor: null, warnings: [] }),
++    note: readNote,
++    noteMetadata: async (path: string) => ({
++      path,
++      size: encoder.encode(h.noteContents[path] ?? "").length,
++      revision: `rev-${path}`,
++      revisionDeferred: false,
++      mediaType: "text/markdown" as const,
++    }),
++    noteBounded: async (path: string) => readNote(path),
++    create: async (path: string, content = "") => {
++      h.createCalls.push({ path, content });
++      h.noteContents[path] = content;
++      return { path, content, revision: `rev-${path}` };
++    },
++    save: async (note: { path: string }, content: string) => {
++      h.noteContents[note.path] = content;
++      return { path: note.path, content, revision: `rev-${note.path}` };
++    },
++    getBacklinks: async () => ({ linked: [], unlinked: [] }),
++  };
++  return { api, isDemo: false };
++});
++
++import { XWorkspace } from "../src/components/XWorkspace";
++
++afterEach(() => {
++  cleanup();
++  vi.resetAllMocks();
++  for (const key of Object.keys(h.noteContents)) delete h.noteContents[key];
++  h.createCalls.length = 0;
++});
++
++/**
++ * Fixture: `Plan` is a duplicated basename (so its name is shown
++ * path-qualified), `Beta` lives at `Notes/Alpha/Beta.md` (so the query `al`
++ * fuzzy-matches its path while its basename stays the label).
++ */
++const NOTES = [
++  "Alpha.md",
++  "Alpha/Plan.md",
++  "Other/Plan.md",
++  "Notes/Alpha/Beta.md",
++];
++
++const SETTINGS = {
++  workspaceId: "x-canonical",
++  useMarkdownLinks: false,
++  newLinkFormat: "shortest" as const,
++  source: "obsidian" as const,
++  detail: "",
++};
++
++function completionState(
++  doc: string,
++  head: number,
++  config: Partial<NoteDecorationConfig> = {},
++): EditorState {
++  return EditorState.create({
++    doc,
++    selection: EditorSelection.cursor(head),
++    extensions: [
++      noteDecorationContext.of({
++        linkSettings: null,
++        notes: NOTES,
++        currentPath: "Daily/Today.md",
++        ...config,
++      }),
++    ],
++  });
++}
++
++describe("wikilinkSource (CM6 autocompletion after [[)", () => {
++  test('the source returns Alpha, Alpha/Plan, Beta for query "al"', () => {
++    const state = completionState("[[al", 4);
++    const result = wikilinkSource(new CompletionContext(state, 4, false));
++    expect(result).toBeTruthy();
++    expect(result!.options.map((option) => option.label)).toEqual([
++      "Alpha",
++      "Alpha/Plan",
++      "Beta",
++    ]);
++    // Completes the text after the `[[` trigger.
++    expect(result!.from).toBe(2);
++  });
++
++  test("fuzzy matches on the basename and shows the relative path when the basename is duplicated", () => {
++    // Query "plan" matches the duplicated basename `Plan`; both notes are
++    // shown path-qualified so they can be told apart.
++    const state = completionState("[[plan", 6);
++    const result = wikilinkSource(new CompletionContext(state, 6, false));
++    expect(result!.options.map((option) => option.label)).toEqual([
++      "Alpha/Plan",
++      "Other/Plan",
++    ]);
++    // A unique basename is shown bare, with the path as detail.
++    const beta = wikilinkSource(
++      new CompletionContext(completionState("[[bet", 5), 5, false),
++    );
++    expect(beta!.options.map((option) => option.label)).toEqual(["Beta"]);
++    expect(beta!.options[0].detail).toBe("Notes/Alpha/Beta");
++  });
++
++  test("returns nothing outside a [[ trigger or for a completed [[link]]", () => {
++    expect(
++      wikilinkSource(new CompletionContext(completionState("al", 2), 2, false)),
++    ).toBeNull();
++    expect(
++      wikilinkSource(new CompletionContext(completionState("[[al]]", 6), 6, false)),
++    ).toBeNull();
++    expect(
++      wikilinkSource(new CompletionContext(completionState("See [[", 6), 6, false)),
++    ).toBeTruthy();
++  });
++
++  test("picking an option applies a full link on pick (wikilink form)", () => {
++    const state = completionState("[[al", 4, { linkSettings: SETTINGS });
++    const result = wikilinkSource(new CompletionContext(state, 4, false))!;
++    const picked = result.options.find((o) => o.label === "Alpha/Plan")!;
++    const view = new EditorView({ state, parent: document.body });
++    (picked.apply as (v: EditorView, c: unknown, f: number, t: number) => void)(
++      view,
++      picked,
++      result.from,
++      4,
++    );
++    // The typed `[[al` is replaced by the complete link — never doubled.
++    expect(view.state.doc.toString()).toBe("[[Alpha/Plan]]");
++    view.destroy();
++  });
++
++  test("picking with markdown-link settings replaces the wikilink trigger and eats an auto-closed ]]", () => {
++    const settings = { ...SETTINGS, useMarkdownLinks: true };
++    const state = completionState("[[al]]", 4, { linkSettings: settings });
++    const result = wikilinkSource(new CompletionContext(state, 4, false))!;
++    const picked = result.options.find((o) => o.label === "Alpha/Plan")!;
++    const view = new EditorView({ state, parent: document.body });
++    (picked.apply as (v: EditorView, c: unknown, f: number, t: number) => void)(
++      view,
++      picked,
++      result.from,
++      4,
++    );
++    expect(view.state.doc.toString()).toBe("[Plan](Alpha/Plan.md)");
++    view.destroy();
++  });
++});
++
++describe("insertLink (linkFor producer rules)", () => {
++  test('insertLink("Plan", { useMarkdownLinks: false, newLinkFormat: "shortest" }) is [[Plan]]', () => {
++    expect(
++      insertLink("Plan", { useMarkdownLinks: false, newLinkFormat: "shortest" }),
++    ).toBe("[[Plan]]");
++  });
++
++  test("with useMarkdownLinks it is [Plan](Alpha/Plan.md) — path-qualified when basename duplicated", () => {
++    expect(
++      insertLink("Plan", { useMarkdownLinks: true, newLinkFormat: "shortest" }, NOTES),
++    ).toBe("[Plan](Alpha/Plan.md)");
++    // The completion passes the path-qualified name directly; same output.
++    expect(
++      insertLink("Alpha/Plan", { useMarkdownLinks: true, newLinkFormat: "shortest" }),
++    ).toBe("[Plan](Alpha/Plan.md)");
++  });
++
++  test("shortest-unique text follows the linkFor rules", () => {
++    expect(
++      insertLink("Notes/Alpha/Beta", {
++        useMarkdownLinks: false,
++        newLinkFormat: "shortest",
++      }, NOTES),
++    ).toBe("[[Beta]]");
++    expect(
++      insertLink("Alpha/Plan", {
++        useMarkdownLinks: false,
++        newLinkFormat: "absolute",
++      }),
++    ).toBe("[[Alpha/Plan]]");
++  });
++});
++
++describe("NotePreview unresolved wikilink → create prompt", () => {
++  test('clicking an unresolved wikilink asks "Create note?" and triggers the create flow with the typed name', () => {
++    const onCreateNote = vi.fn();
++    const { container } = render(
++      <NotePreview
++        content={"See [[Foo]] and [[Alpha/Plan|the plan]]."}
++        onCreateNote={onCreateNote}
++      />,
++    );
++    const unresolved = container.querySelectorAll(
++      '[data-unresolved="true"][data-wikilink-target]',
++    );
++    expect(unresolved.length).toBe(2);
++    expect(unresolved[0].getAttribute("title")).toBe(
++      "Unresolved note: Foo — Create note?",
++    );
++    fireEvent.click(unresolved[0]);
++    expect(onCreateNote).toHaveBeenCalledWith("Foo");
++    // The typed target is handed over, never the alias.
++    fireEvent.click(unresolved[1]);
++    expect(onCreateNote).toHaveBeenCalledWith("Alpha/Plan");
++    expect(onCreateNote).toHaveBeenCalledTimes(2);
++  });
++
++  test("keyboard activation triggers the create flow too", () => {
++    const onCreateNote = vi.fn();
++    const { container } = render(
++      <NotePreview content={"[[Foo]]"} onCreateNote={onCreateNote} />,
++    );
++    const unresolved = container.querySelector(
++      '[data-unresolved="true"][data-wikilink-target]',
++    ) as HTMLElement;
++    expect(unresolved.getAttribute("role")).toBe("button");
++    fireEvent.keyDown(unresolved, { key: "Enter" });
++    expect(onCreateNote).toHaveBeenCalledWith("Foo");
++  });
++
++  test("resolved links open notes and never trigger the create flow", () => {
++    const onCreateNote = vi.fn();
++    const onOpenNote = vi.fn();
++    const { container } = render(
++      <NotePreview
++        content={"[[Alpha]]"}
++        currentPath="Daily/Today.md"
++        onOpenNote={onOpenNote}
++        onCreateNote={onCreateNote}
++        resolveNotePath={(target) =>
++          resolveObsidianNotePath(target, NOTES, "Daily/Today.md", SETTINGS)
++        }
++      />,
++    );
++    const link = container.querySelector("a[data-wikilink-path]") as HTMLElement;
++    expect(link.getAttribute("data-wikilink-path")).toBe("Alpha.md");
++    fireEvent.click(link);
++    expect(onOpenNote).toHaveBeenCalledWith("Alpha.md");
++    expect(onCreateNote).not.toHaveBeenCalled();
++  });
++});
++
++describe("NoteEditor mounts the completion (and keeps T4's slash menu)", () => {
++  function editorView(): EditorView {
++    const content = screen.getByLabelText("Markdown editor");
++    const view = EditorView.findFromDOM(content as HTMLElement);
++    expect(view).toBeTruthy();
++    return view as EditorView;
++  }
++
++  function type(view: EditorView, text: string) {
++    const from = view.state.selection.main.head;
++    view.dispatch({
++      changes: { from, insert: text },
++      selection: EditorSelection.cursor(from + text.length),
++    });
++  }
++
++  test("noteExtensions exposes wikilinkSource as completion language data", () => {
++    render(
++      <NoteEditor
++        value=""
++        onChange={() => {}}
++        noteNames={NOTES}
++        linkSettings={SETTINGS}
++      />,
++    );
++    const view = editorView();
++    expect(
++      view.state.languageDataAt<CompletionSource>(
++        "autocomplete",
++        view.state.selection.main.head,
++      ),
++    ).toContain(wikilinkSource);
++  });
++
++  test("typing `[[al` in the editor completes from the workspace note list", () => {
++    render(
++      <NoteEditor
++        value=""
++        onChange={() => {}}
++        noteNames={NOTES}
++        linkSettings={SETTINGS}
++      />,
++    );
++    const view = editorView();
++    type(view, "[[al");
++    const result = wikilinkSource(
++      new CompletionContext(view.state, view.state.selection.main.head, false),
++    );
++    expect(result!.options.map((option) => option.label)).toEqual([
++      "Alpha",
++      "Alpha/Plan",
++      "Beta",
++    ]);
++  });
++
++  test("the slash menu still opens and applies (keymap coexistence)", async () => {
++    render(
++      <NoteEditor
++        value=""
++        onChange={() => {}}
++        noteNames={NOTES}
++        linkSettings={SETTINGS}
++      />,
++    );
++    const view = editorView();
++    const content = screen.getByLabelText("Markdown editor");
++    type(view, "/h2");
++    await screen.findByRole("listbox", { name: "Slash commands" });
++    fireEvent.keyDown(content, { key: "Enter" });
++    await waitFor(() => {
++      expect(screen.queryByRole("listbox")).toBeNull();
++    });
++    expect(view.state.doc.toString()).toBe("## ");
++  });
++});
++
++describe("XWorkspace create-on-link flow", () => {
++  test("unresolved click opens the create-note form pre-filled, then navigates", async () => {
++    h.noteContents["Bar.md"] = "See [[Foo]].";
++    render(<XWorkspace reportDirty={() => {}} requestedPath="Bar.md" />);
++    await screen.findByRole("heading", { level: 2, name: "Bar.md" });
++    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
++    const unresolved = await screen.findByTitle(/— Create note\?$/);
++    expect(unresolved.getAttribute("data-wikilink-target")).toBe("Foo");
++    fireEvent.click(unresolved);
++    // The existing create-note form, pre-filled with the typed name.
++    const input = screen.getByPlaceholderText(
++      "Projects/note.md",
++    ) as HTMLInputElement;
++    expect(input.value).toBe("Foo.md");
++    fireEvent.click(screen.getByRole("button", { name: "Create note" }));
++    await waitFor(() => {
++      expect(h.createCalls).toEqual([{ path: "Foo.md", content: "" }]);
++    });
++    // …then navigates to the created note.
++    await screen.findByRole("heading", { level: 2, name: "Foo.md" });
++    // The backlink already points back: the clicked `[[Foo]]` in the source
++    // note resolves to the created note with no rewrite of the source text.
++    expect(h.noteContents["Bar.md"]).toBe("See [[Foo]].");
++    expect(
++      resolveObsidianNotePath("Foo", ["Bar.md", "Foo.md"], "Bar.md", SETTINGS),
++    ).toBe("Foo.md");
++  });
++});

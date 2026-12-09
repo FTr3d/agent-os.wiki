@@ -1,0 +1,477 @@
+diff --git a/server/links.ts b/server/links.ts
+index a9e5a5a..0e1a285 100644
+--- a/server/links.ts
++++ b/server/links.ts
+@@ -149,7 +149,21 @@ export function linkTextFor(
+     text =
+       posix.relative(posix.dirname(options.from), targetPath) ||
+       posix.basename(targetPath);
+-  else text = shortestUnique(targetPath, options.notes);
++  else {
++    text = shortestUnique(targetPath, options.notes);
++    // `shortestUnique` degenerates to the bare basename for a root-level
++    // duplicate ("Next.md" vs "Folder/Next.md"): the bare text reads back as
++    // ambiguous. Qualify explicitly — the same rule as the editor's
++    // `insertLink` producer, so both write `[[/Next]]` and the reference
++    // survives renames and new-link creation alike.
++    const base = posix.basename(text);
++    if (
++      !text.includes("/") &&
++      options.notes.filter((n) => posix.basename(strip(n)) === base).length > 1
++    ) {
++      text = targetPath.includes("/") ? targetPath : "/" + text;
++    }
++  }
+   if (!text) text = posix.basename(targetPath);
+   return text;
+ }
+@@ -218,12 +232,14 @@ function relativeJoin(
+   target: string,
+ ): string | null {
+   if (!currentPath || !isSafeNotePath(currentPath)) return null;
+-  const decoded = safeDecode(target);
+-  if (!decoded || decoded.startsWith("/") || decoded.includes("\\")) {
++  // `target` already carries its one `safeDecode` result: every caller
++  // decodes exactly once (kept verbatim with the client's `relativeJoin` in
++  // NotePreview.tsx), so producer and reader always agree on the path.
++  if (!target || target.startsWith("/") || target.includes("\\")) {
+     return null;
+   }
+   const parts = currentPath.split("/").slice(0, -1);
+-  for (const segment of decoded.split("/")) {
++  for (const segment of target.split("/")) {
+     if (segment === "" || segment === ".") continue;
+     if (segment === "..") {
+       if (!parts.length) return null;
+@@ -940,6 +956,13 @@ export function rewriteLinks(
+     };
+     const newTargetText = () =>
+       linkTextFor(to, { notes: renamedNotes, settings, from: sourcePath });
++    // An explicitly root-qualified link (`[[/Plan]]`, `[x](/Plan.md)`) keeps
++    // its root form across the move (`[[/Next]]`) — dropping the `/` could
++    // leave a bare spelling that reads back as ambiguous after the rename.
++    const rootQualifiedText = (target: string | null) =>
++      target && target.startsWith("/")
++        ? "/" + to.replace(NOTE_EXTENSION, "")
++        : null;
+ 
+     const edits: RewriteEdit[] = [];
+     const defEdits = new Map<MdNode, RewriteEdit>();
+@@ -963,8 +986,10 @@ export function rewriteLinks(
+         resolvedVia.exact !== null
+           ? // The reader's own resolved-link URL: the exact new path.
+             NOTE_SCHEME + encodeURIComponent(to)
+-          : markdownHref(newTargetText(), span.bracketed) +
+-            destinationSuffix(node.url);
++          : markdownHref(
++              rootQualifiedText(resolvedVia.target) ?? newTargetText(),
++              span.bracketed,
++            ) + destinationSuffix(node.url);
+       const edit = {
+         start: pos.start.offset + span.start,
+         end: pos.start.offset + span.end,
+@@ -994,7 +1019,7 @@ export function rewriteLinks(
+             edits.push({
+               start: innerStart + span.start,
+               end: innerStart + span.end,
+-              replacement: newTargetText(),
++              replacement: rootQualifiedText(target) ?? newTargetText(),
+             });
+           }
+           break;
+diff --git a/src/components/NotePreview.tsx b/src/components/NotePreview.tsx
+index c681b9d..f594475 100644
+--- a/src/components/NotePreview.tsx
++++ b/src/components/NotePreview.tsx
+@@ -129,18 +129,24 @@ export function resolveRelativeNotePath(
+ ): string | null {
+   const withoutHash = href.split("#")[0].split("?")[0];
+   if (!/\.(md|markdown)$/i.test(withoutHash)) return null;
+-  return relativeJoin(currentPath, withoutHash);
++  const decoded = safeDecode(withoutHash);
++  return decoded === null ? null : relativeJoin(currentPath, decoded);
+ }
+ 
+-/** Workspace-relative join with `..` rejection at the root boundary. */
++/**
++ * Workspace-relative join with `..` rejection at the root boundary. `target`
++ * must already carry its one `safeDecode` result: every caller decodes
++ * exactly once, so what the reader resolves and what create-on-link derives
++ * (`deriveCreatePath`) are always the same path — a doubly-encoded spelling
++ * (`A%2520B`) means the one-encoded file (`A%20B.md`) on both sides.
++ */
+ function relativeJoin(currentPath: string | undefined, target: string): string | null {
+   if (!currentPath || !isSafeNotePath(currentPath)) return null;
+-  const decoded = safeDecode(target);
+-  if (!decoded || decoded.startsWith("/") || decoded.includes("\\")) {
++  if (!target || target.startsWith("/") || target.includes("\\")) {
+     return null;
+   }
+   const parts = currentPath.split("/").slice(0, -1);
+-  for (const segment of decoded.split("/")) {
++  for (const segment of target.split("/")) {
+     if (segment === "" || segment === ".") continue;
+     if (segment === "..") {
+       if (!parts.length) return null;
+diff --git a/src/components/XWorkspace.tsx b/src/components/XWorkspace.tsx
+index 052cd20..e11834e 100644
+--- a/src/components/XWorkspace.tsx
++++ b/src/components/XWorkspace.tsx
+@@ -33,7 +33,11 @@ import BacklinksPane from "./notes/BacklinksPane";
+ import NoteEditor from "./notes/NoteEditor";
+ import PageIdentity from "./notes/PageIdentity";
+ import { deriveCreatePath } from "./notes/wikilinkComplete";
+-import { NotePreview, resolveObsidianNotePath } from "./NotePreview";
++import {
++  NotePreview,
++  resolveObsidianNote,
++  resolveObsidianNotePath,
++} from "./NotePreview";
+ import { ConfirmDialog } from "./ui/confirm-dialog";
+ import "./x-workspace.css";
+ 
+@@ -1746,17 +1750,23 @@ export function XWorkspace({
+     if (foreignWorkspace || foreignWorkspaceNow()) return;
+     const name = target.trim();
+     if (!name) return;
+-    const derived = deriveCreatePath(
+-      name,
+-      noteRef.current?.path ?? activePathRef.current,
+-      linkSettingsStatus === "ready" ? linkSettings : null,
+-    );
++    const currentPath = noteRef.current?.path ?? activePathRef.current;
++    const settings = linkSettingsStatus === "ready" ? linkSettings : null;
++    const derived = deriveCreatePath(name, currentPath, settings, notePaths);
+     if (!derived) {
++      // Ambiguity is not absence: refuse visibly rather than create a note
++      // the original link would still not resolve to.
++      const reason = settings
++        ? resolveObsidianNote(name, notePaths, currentPath, settings).reason
++        : "missing";
+       setError(
+-        `Cannot create “${name}” from here: its destination is unknown. ` +
+-          (linkSettingsStatus === "ready"
+-            ? "The target would leave the workspace."
+-            : "The vault's Obsidian link settings are not known yet, so an unqualified link could point at a different note."),
++        reason === "ambiguous"
++          ? `Cannot create “${name}”: that name already matches more than one note, so the link would stay ambiguous.`
++          : reason === "resolved"
++            ? `Cannot create “${name}”: a note already resolves to this link.`
++            : settings
++              ? `Cannot create “${name}” from here: the target would leave the workspace.`
++              : `Cannot create “${name}”: the vault's Obsidian link settings are not known yet, so an unqualified link could point at a different note.`,
+       );
+       return;
+     }
+diff --git a/src/components/notes/NoteEditor.tsx b/src/components/notes/NoteEditor.tsx
+index 3c06997..81c6829 100644
+--- a/src/components/notes/NoteEditor.tsx
++++ b/src/components/notes/NoteEditor.tsx
+@@ -9,6 +9,7 @@ import {
+   autocompletion,
+   closeBrackets,
+   closeBracketsKeymap,
++  closeCompletion,
+   completionKeymap,
+ } from "@codemirror/autocomplete";
+ import { searchKeymap } from "@codemirror/search";
+@@ -360,6 +361,9 @@ export default function NoteEditor({
+         noteDecorationContext.of(noteContextRef.current),
+       ),
+     });
++    // A reconfigured context invalidates any open `[[` completion: its
++    // options were built against settings/note names that no longer hold.
++    closeCompletion(view);
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [noteContextKey]);
+ 
+diff --git a/src/components/notes/wikilinkComplete.ts b/src/components/notes/wikilinkComplete.ts
+index 0c13bda..4620c33 100644
+--- a/src/components/notes/wikilinkComplete.ts
++++ b/src/components/notes/wikilinkComplete.ts
+@@ -7,6 +7,7 @@ import {
+ import type { EditorView } from "@codemirror/view";
+ import type { WorkspaceLinkSettings } from "../../../shared/types";
+ import { isSafeNotePath } from "../../navigation";
++import { resolveObsidianNote } from "../NotePreview";
+ import { noteDecorationContext } from "./decorations";
+ 
+ /**
+@@ -214,6 +215,13 @@ function containedJoin(
+  * note's path and the vault's authoritative link settings — never a
+  * substitute pick among existing notes.
+  *
++ * Ambiguity is not absence: a typed target that already matches several
++ * notes (or resolves to one) under the current settings is refused — creating
++ * anything would leave the original link unresolved or pointing at the wrong
++ * note. Only a genuinely missing target derives a destination, checked
++ * through the same `resolveObsidianNote` contract the reader uses, so the
++ * created path is exactly where the link points.
++ *
+  * - Explicit `./`, `../` targets join against the source note's folder with
+  *   root containment (`../Foo` from `Folder/Bar.md` → `Foo.md`; a target that
+  *   would escape the workspace is refused).
+@@ -226,12 +234,16 @@ function containedJoin(
+  *   format decides whether the link means root or source-relative, and a
+  *   guess would create a note the link still does not resolve to.
+  *
+- * Returns `null` when no contained destination can be derived.
++ * Percent-encoding is decoded exactly once here and once in the reader, so a
++ * doubly-encoded target (`../A%2520B`) creates `A%20B.md` — the same path the
++ * reader resolves it to. Returns `null` when no contained destination can be
++ * derived.
+  */
+ export function deriveCreatePath(
+   target: string,
+   currentPath: string | undefined,
+   settings: LinkSettingsLike,
++  notes: readonly string[] = [],
+ ): string | null {
+   const raw = target.trim();
+   if (
+@@ -242,6 +254,10 @@ export function deriveCreatePath(
+   ) {
+     return null;
+   }
++  // The typed target must be absent, not merely unresolved: an ambiguous or
++  // already-resolved name cannot be fixed by creating another note.
++  const resolution = resolveObsidianNote(raw, notes, currentPath, settings);
++  if (resolution.reason !== "missing") return null;
+   const decoded = safeDecode(raw);
+   if (!decoded) return null;
+   const cleaned = decoded.replace(/^<|>$/g, "");
+@@ -391,7 +407,21 @@ export function wikilinkSource(
+         option.path === option.label ? undefined : option.path,
+       type: "text",
+       apply: (view: EditorView, completion: Completion, from: number, to: number) => {
+-        const link = insertLink(option.path, settings, notes, config.currentPath);
++        // Revalidate at acceptance: the note context can be reconfigured
++        // (settings arriving, vanishing or changing) while the menu is open,
++        // and the query-time values must never decide what gets inserted.
++        // Unknown settings insert nothing rather than a link the vault's
++        // real format would read elsewhere.
++        const current = view.state.facet(noteDecorationContext);
++        const currentSettings = current.linkSettings;
++        if (!currentSettings) return;
++        const link = insertLink(
++          option.path,
++          currentSettings,
++          current.notes ?? [],
++          current.currentPath,
++        );
++        if (!link) return;
+         const end =
+           view.state.sliceDoc(to, to + 2) === "]]" ? to + 2 : to;
+         view.dispatch({
+@@ -403,5 +433,16 @@ export function wikilinkSource(
+     }),
+   );
+   if (!options.length) return null;
+-  return { from: trigger.from, to: trigger.to, options, filter: false };
++  return {
++    from: trigger.from,
++    to: trigger.to,
++    options,
++    filter: false,
++    // Stale options die with their settings: once the authoritative format
++    // is gone the menu is invalid — acceptance would have nothing to insert.
++    update: (current, _from, _to, updateContext) =>
++      updateContext.state.facet(noteDecorationContext).linkSettings
++        ? current
++        : null,
++  };
+ }
+diff --git a/tests/note-wikilink.test.tsx b/tests/note-wikilink.test.tsx
+index 34033ac..01d37e1 100644
+--- a/tests/note-wikilink.test.tsx
++++ b/tests/note-wikilink.test.tsx
+@@ -632,3 +632,99 @@ describe("deriveCreatePath (create-on-link destinations)", () => {
+     expect(deriveCreatePath("../Foo", "Folder/Bar.md", null)).toBe("Foo.md");
+   });
+ });
++
++describe("create-on-link: ambiguity is not absence", () => {
++  test("an ambiguous typed target is refused; absence and explicit forms still derive", () => {
++    const dup = ["A/Plan.md", "B/Plan.md"];
++    // `[[Plan]]` already matches two notes — creating root Plan.md would
++    // leave the link ambiguous, so nothing is derived.
++    expect(deriveCreatePath("Plan", "Bar.md", SETTINGS, dup)).toBeNull();
++    // Absence derives normally.
++    expect(deriveCreatePath("Foo", "Bar.md", SETTINGS, dup)).toBe("Foo.md");
++    // An explicit root target selects one note unambiguously.
++    expect(deriveCreatePath("/Plan", "Bar.md", SETTINGS, dup)).toBe("Plan.md");
++  });
++
++  test("XWorkspace refuses an ambiguous create-on-link visibly and creates nothing", async () => {
++    h.noteContents["A/Plan.md"] = "a\n";
++    h.noteContents["B/Plan.md"] = "b\n";
++    h.noteContents["Bar.md"] = "See [[Plan]].\n";
++    render(<XWorkspace reportDirty={() => {}} requestedPath="Bar.md" />);
++    await screen.findByRole("heading", { level: 2, name: "Bar.md" });
++    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
++    const unresolved = await screen.findByTitle(/— Create note\?$/);
++    fireEvent.click(unresolved);
++    // No form, nothing created — a visible refusal instead.
++    expect(screen.queryByPlaceholderText("Projects/note.md")).toBeNull();
++    expect(h.createCalls).toEqual([]);
++    expect(screen.getByRole("alert").textContent).toMatch(/ambiguous/i);
++  });
++
++  test("a double-encoded target derives the exact path the reader resolves", () => {
++    const created = deriveCreatePath("../A%2520B", "Folder/Bar.md", SETTINGS);
++    expect(created).toBe("A%20B.md");
++    // The reader resolves the typed target to the same path: one consistent
++    // decode on both sides, so the created note is where the link points.
++    expect(
++      resolveObsidianNotePath(
++        "../A%2520B",
++        ["Folder/Bar.md", "A%20B.md"],
++        "Folder/Bar.md",
++        SETTINGS,
++      ),
++    ).toBe("A%20B.md");
++  });
++});
++
++describe("acceptance revalidates the current settings", () => {
++  function pickedOption(label: string, settings: typeof SETTINGS | null) {
++    const state = completionState("[[al", 4, { linkSettings: settings });
++    const result = wikilinkSource(new CompletionContext(state, 4, false))!;
++    return {
++      result,
++      picked: result.options.find((option) => option.label === label)!,
++    };
++  }
++
++  test("settings vanishing before acceptance insert nothing", () => {
++    const { result, picked } = pickedOption("Alpha/Plan", SETTINGS);
++    const stale = completionState("[[al", 4, { linkSettings: null });
++    const view = new EditorView({ state: stale, parent: document.body });
++    (picked.apply as (v: EditorView, c: unknown, f: number, t: number) => void)(
++      view,
++      picked,
++      result.from,
++      4,
++    );
++    expect(view.state.doc.toString()).toBe("[[al");
++    view.destroy();
++  });
++
++  test("settings changing before acceptance re-derive the link from current settings", () => {
++    const { result, picked } = pickedOption("Alpha/Plan", SETTINGS);
++    const markdown = completionState("[[al", 4, {
++      linkSettings: { ...SETTINGS, useMarkdownLinks: true },
++    });
++    const view = new EditorView({ state: markdown, parent: document.body });
++    (picked.apply as (v: EditorView, c: unknown, f: number, t: number) => void)(
++      view,
++      picked,
++      result.from,
++      4,
++    );
++    expect(view.state.doc.toString()).toBe("[Plan](Alpha/Plan.md)");
++    view.destroy();
++  });
++
++  test("an open result invalidates when the settings become null", () => {
++    const { result } = pickedOption("Alpha/Plan", SETTINGS);
++    const stale = new CompletionContext(
++      completionState("[[al", 4, { linkSettings: null }),
++      4,
++      false,
++    );
++    expect(result.update?.(result, result.from, 4, stale)).toBeNull();
++    const live = new CompletionContext(completionState("[[al", 4), 4, false);
++    expect(result.update?.(result, result.from, 4, live)).toBe(result);
++  });
++});
+diff --git a/tests/rename-rewrite.test.ts b/tests/rename-rewrite.test.ts
+index a11010a..3fff9f5 100644
+--- a/tests/rename-rewrite.test.ts
++++ b/tests/rename-rewrite.test.ts
+@@ -13,7 +13,12 @@ import { dirname, join } from "node:path";
+ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { Store } from "../server/store.js";
+-import { buildBacklinkIndex, rewriteLinks } from "../server/links.js";
++import {
++  buildBacklinkIndex,
++  linkFor,
++  resolveObsidianNotePath,
++  rewriteLinks,
++} from "../server/links.js";
+ import type { WorkspaceLinkSettings } from "../shared/types.js";
+ 
+ const SCRATCH = process.env.TMPDIR ?? tmpdir();
+@@ -239,6 +244,71 @@ test("unreadable notes keep their namespace: ambiguous links stay untouched", ()
+   expect(rewrites).toEqual([{ path: "Note.md", content: "[[Journal]] [[Dup]]\n" }]);
+ });
+ 
++/* ------------------------------------------------------------------ *
++ * Fix round 2: producer/rename reconciliation. The editor's producer
++ * (insertLink) qualifies root-level duplicates explicitly; the server's
++ * rename rewrite must not strip that qualification — a working reference
++ * must survive the move unambiguously (editor → rename → reader).
++ * ------------------------------------------------------------------ */
++
++test("an explicit root wikilink keeps its root qualification across rename", async () => {
++  const store = await seedVault({
++    "Source.md": "See [[/Plan]].\n",
++    "Plan.md": "plan\n",
++    "Folder/Next.md": "the other next\n",
++  });
++  const before = await store.read("Plan.md");
++  const result = await store.rename("Plan.md", "Next.md", before.revision);
++  expect(result.rewritten).toEqual(["Source.md"]);
++  expect((await store.read("Source.md")).content).toBe("See [[/Next]].\n");
++  // The rewritten link resolves unambiguously to the renamed note…
++  const notes = ["Source.md", "Next.md", "Folder/Next.md"];
++  expect(resolveObsidianNotePath("/Next", notes, "Source.md", SHORT)).toBe(
++    "Next.md",
++  );
++  // …while the bare spelling the old rewrite produced stays ambiguous.
++  expect(resolveObsidianNotePath("Next", notes, "Source.md", SHORT)).toBeNull();
++});
++
++test("an unqualified root link also survives a rename into a duplicated basename", async () => {
++  const store = await seedVault({
++    "Source.md": "See [[Plan]].\n",
++    "Plan.md": "plan\n",
++    "Folder/Next.md": "the other next\n",
++  });
++  const before = await store.read("Plan.md");
++  const result = await store.rename("Plan.md", "Next.md", before.revision);
++  expect(result.rewritten).toEqual(["Source.md"]);
++  // `[[Next]]` would be ambiguous after the move; the producer qualifies.
++  expect((await store.read("Source.md")).content).toBe("See [[/Next]].\n");
++});
++
++test("explicit root Markdown destinations keep their root form across rename", async () => {
++  const store = await seedVault({
++    "Source.md": "See [p](/Plan.md).\n",
++    "Plan.md": "plan\n",
++    "Folder/Next.md": "the other next\n",
++  });
++  const before = await store.read("Plan.md");
++  await store.rename("Plan.md", "Next.md", before.revision);
++  expect((await store.read("Source.md")).content).toBe("See [p](/Next.md).\n");
++});
++
++test("the server producer qualifies root duplicates exactly like the editor's insertLink", () => {
++  const notes = ["Next.md", "Folder/Next.md"];
++  expect(linkFor("Next.md", { notes, settings: SHORT })).toBe("[[/Next]]");
++  expect(
++    linkFor("Next.md", {
++      notes,
++      settings: { useMarkdownLinks: true, newLinkFormat: "shortest" },
++    }),
++  ).toBe("[Next](/Next.md)");
++  // A non-root duplicate keeps its shortest-unique suffix instead.
++  expect(linkFor("Folder/Next.md", { notes, settings: SHORT })).toBe(
++    "[[Folder/Next]]",
++  );
++});
++
+ /* ------------------------------------------------------------------ *
+  * Fix round 1 regressions: Markdown-link destination rewrites.
+  * ------------------------------------------------------------------ */

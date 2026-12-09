@@ -1,0 +1,291 @@
+diff --git a/server/links.ts b/server/links.ts
+index 285f22e..a9e5a5a 100644
+--- a/server/links.ts
++++ b/server/links.ts
+@@ -154,8 +154,14 @@ export function linkTextFor(
+   return text;
+ }
+ 
+-/** Markdown-link destination for a path text, angle-bracketed when required. */
+-function markdownHref(text: string): string {
++/**
++ * Markdown-link destination for a path text. `linkFor` emits the unbracketed
++ * form (angle brackets only when the text needs them); a rewrite into an
++ * already-bracketed destination emits the %20-encoded text bare, inside the
++ * existing brackets — a second pair (`<<…>>`) is not a link.
++ */
++function markdownHref(text: string, bracketed = false): string {
++  if (bracketed) return `${text.replace(/ /g, "%20")}.md`;
+   return /[\s()]/.test(text)
+     ? `<${text.replace(/ /g, "%20")}.md>`
+     : `${text}.md`;
+@@ -805,18 +811,22 @@ function wikiTargetSpan(inner: string): { start: number; end: number } | null {
+  * Destination span inside a link's source (`[label](dest "title")`,
+  * `<note:…>` autolink, or `[id]: dest "title"` definition), so a rewrite can
+  * replace the destination alone and leave the label, title and punctuation
+- * byte-exact. Returns null when the source cannot be scanned — the token is
+- * then left untouched rather than guessed at.
++ * byte-exact. `bracketed` reports whether the destination sits inside `<…>`
++ * so a rewrite can fill the existing brackets instead of nesting a second
++ * pair. Returns null when the source cannot be scanned — the token is then
++ * left untouched rather than guessed at.
+  */
+ function destinationSpan(
+   slice: string,
+   form: "link" | "definition" | "autolink",
+-): { start: number; end: number } | null {
++): { start: number; end: number; bracketed: boolean } | null {
+   let i = 0;
+   if (form === "autolink") {
+     if (slice[0] !== "<") return null;
+     const close = slice.indexOf(">");
+-    return close === -1 ? null : { start: 1, end: close };
++    return close === -1
++      ? null
++      : { start: 1, end: close, bracketed: true };
+   }
+   while (i < slice.length && (slice[i] === " " || slice[i] === "\t")) i++;
+   if (slice[i] !== "[") return null;
+@@ -842,11 +852,15 @@ function destinationSpan(
+   } else {
+     if (slice[i] !== ":") return null;
+     i++;
+-    while (i < slice.length && (slice[i] === " " || slice[i] === "\t")) i++;
+   }
++  // CommonMark allows whitespace before the destination; skip it so the
++  // splice covers the destination itself, not the space before it.
++  while (i < slice.length && (slice[i] === " " || slice[i] === "\t")) i++;
+   if (slice[i] === "<") {
+     const close = slice.indexOf(">", i + 1);
+-    return close === -1 ? null : { start: i + 1, end: close };
++    return close === -1
++      ? null
++      : { start: i + 1, end: close, bracketed: true };
+   }
+   const start = i;
+   let parens = 0;
+@@ -862,7 +876,7 @@ function destinationSpan(
+       parens -= 1;
+     } else if (c === " " || c === "\t" || c === "\n" || c === "\r") break;
+   }
+-  return { start, end: i };
++  return { start, end: i, bracketed: false };
+ }
+ 
+ type RewriteEdit = { start: number; end: number; replacement: string };
+@@ -949,7 +963,8 @@ export function rewriteLinks(
+         resolvedVia.exact !== null
+           ? // The reader's own resolved-link URL: the exact new path.
+             NOTE_SCHEME + encodeURIComponent(to)
+-          : markdownHref(newTargetText()) + destinationSuffix(node.url);
++          : markdownHref(newTargetText(), span.bracketed) +
++            destinationSuffix(node.url);
+       const edit = {
+         start: pos.start.offset + span.start,
+         end: pos.start.offset + span.end,
+diff --git a/tests/demo-backlinks-parity.test.ts b/tests/demo-backlinks-parity.test.ts
+new file mode 100644
+index 0000000..ebf22a0
+--- /dev/null
++++ b/tests/demo-backlinks-parity.test.ts
+@@ -0,0 +1,130 @@
++import { expect, test } from "vitest";
++import { buildBacklinkIndex } from "../server/links";
++import { reviewedDemoApi as createDemoApi } from "./policy-fixture";
++import type { WorkspaceLinkSettings } from "../shared/types";
++
++/**
++ * Drift guard for the demo adapter's client-safe backlink port
++ * (`src/demo.ts` re-implements `server/links.ts`'s index semantics because
++ * `server/**` cannot ship in the browser bundle). The expected results are
++ * computed by importing the server's own `buildBacklinkIndex` — never
++ * duplicated as literals — so the committed probe fails whenever either copy
++ * changes behavior relative to the other. The fixture exercises every
++ * link-shape class the two copies must agree on.
++ */
++
++const settings: WorkspaceLinkSettings = {
++  workspaceId: "x-canonical",
++  useMarkdownLinks: false,
++  newLinkFormat: "shortest",
++  source: "default",
++  detail: "parity probe — values other than newLinkFormat are unused",
++};
++
++const alpha = [
++  "# Alpha",
++  "",
++  "Wikilink: [[Archive/Beta]] resolves by suffix.",
++  "",
++  "Alias: [[Archive/Beta|the archived one]].",
++  "",
++  "Markdown: [x](Notes/Beta.md).",
++  "",
++  "Root-relative: [y](/Archive/Beta.md).",
++  "",
++  "Note form: [z](note:Notes/Beta.md).",
++  "",
++  "Reference: [r][dup] and [r2][dup].",
++  "",
++  "[dup]: Notes/Beta.md",
++  "[dup]: Nope.md",
++  "",
++  "Plain Beta and beta and BETA mentions here.",
++  "",
++  "Fenced code:",
++  "",
++  "```",
++  "Beta in a fence",
++  "```",
++  "",
++  "Inline code with `Beta` inside.",
++  "",
++  "<div>Beta in raw html</div>",
++  "",
++  "Escaped \\[[Beta]] stays literal.",
++  "",
++  "Bare [[Beta]] is ambiguous.",
++  "",
++  "[[Nope]] unresolved stays inert.",
++].join("\n");
++
++const fixture: { path: string; content: string }[] = [
++  // Duplicate basename pair: bare `[[Beta]]` stays ambiguous, unlinked
++  // mentions of "Beta" fan out to both notes, self-mentions are excluded.
++  { path: "Notes/Beta.md", content: "# Beta\n\nBack to [[Alpha]]. Beta mentions itself once.\n" },
++  { path: "Archive/Beta.md", content: "# Archived Beta\n\nNothing links out from here.\n" },
++  // Every link-shape and exclusion class in one source note.
++  { path: "Notes/Alpha.md", content: alpha },
++];
++
++function demoStorage() {
++  const store = new Map<string, string>();
++  return {
++    getItem: (key: string) => store.get(key) ?? null,
++    setItem: (key: string, value: string) => void store.set(key, value),
++  };
++}
++
++test("demo getBacklinks stays byte-equal to the server buildBacklinkIndex", async () => {
++  const api = createDemoApi(demoStorage());
++  for (const file of fixture) await api.create(file.path, file.content);
++
++  // The adapter derives from every demo note (the seeded sample notes
++  // included), so the expected index is built over the same full listing.
++  const files: { path: string; content: string | null }[] = [];
++  for (const entry of await api.entries()) {
++    if (entry.kind !== "file") continue;
++    files.push({
++      path: entry.path,
++      content: (await api.note(entry.path)).content,
++    });
++  }
++  const expected = buildBacklinkIndex(files, settings);
++
++  for (const file of files) {
++    const fromDemo = await api.getBacklinks(file.path);
++    const want = expected.get(file.path) ?? { linked: [], unlinked: [] };
++    expect({ path: file.path, ...fromDemo }).toEqual({
++      path: file.path,
++      linked: want.linked,
++      unlinked: want.unlinked,
++    });
++  }
++
++  // The probe is worthless if the fixture produced no hits: both classes must
++  // be exercised on the duplicate-basename pair.
++  const beta = await api.getBacklinks("Notes/Beta.md");
++  const archived = await api.getBacklinks("Archive/Beta.md");
++  expect(beta.linked.length).toBeGreaterThan(0);
++  expect(beta.unlinked.length).toBeGreaterThan(0);
++  expect(archived.linked.length).toBeGreaterThan(0);
++  expect(archived.unlinked.length).toBeGreaterThan(0);
++
++  // Code, inline code and raw HTML never leak into hit contexts — proving the
++  // exclusion classes are active, not merely agreed upon.
++  const contexts = [
++    ...beta.linked,
++    ...beta.unlinked,
++    ...archived.linked,
++    ...archived.unlinked,
++  ].map((hit) => hit.context);
++  for (const hidden of ["Beta in a fence", "Beta in raw html", "`Beta` inside"]) {
++    expect(contexts.some((context) => context.includes(hidden))).toBe(false);
++  }
++
++  // Unknown valid path: an empty result, never an error.
++  expect(await api.getBacklinks("Notes/Nope.md")).toEqual({
++    linked: [],
++    unlinked: [],
++  });
++});
+diff --git a/tests/rename-rewrite.test.ts b/tests/rename-rewrite.test.ts
+index cd6da86..a11010a 100644
+--- a/tests/rename-rewrite.test.ts
++++ b/tests/rename-rewrite.test.ts
+@@ -238,3 +238,65 @@ test("unreadable notes keep their namespace: ambiguous links stay untouched", ()
+   // `[[Dup]]` is ambiguous even though one duplicate is unreadable.
+   expect(rewrites).toEqual([{ path: "Note.md", content: "[[Journal]] [[Dup]]\n" }]);
+ });
++
++/* ------------------------------------------------------------------ *
++ * Fix round 1 regressions: Markdown-link destination rewrites.
++ * ------------------------------------------------------------------ */
++
++test("angle-form destinations keep their brackets when the new name has spaces", async () => {
++  const store = await seedVault(
++    {
++      "A.md": "[x](<B.md>)\n[y](<B>)\n",
++      "B.md": "b\n",
++    },
++    { ...SHORT, useMarkdownLinks: true },
++  );
++  const beforeB = await store.read("B.md");
++  const result = await store.rename("B.md", "Archive/New Name.md", beforeB.revision);
++  expect(result.rewritten).toEqual(["A.md"]);
++  const after = await store.read("A.md");
++  // The %20-encoded text goes INSIDE the existing brackets — never
++  // re-wrapped in a second pair (`<<New%20Name.md>>` is not a link).
++  expect(after.content).toBe("[x](<New%20Name.md>)\n[y](<New%20Name.md>)\n");
++  // And the rewritten links still resolve: no 0-backlinks-after-rewrite.
++  const index = buildBacklinkIndex(
++    [
++      { path: "A.md", content: after.content },
++      { path: "Archive/New Name.md", content: result.note.content },
++    ],
++    { ...SHORT, useMarkdownLinks: true },
++  );
++  // Both rewritten links resolve — one hit per source line.
++  expect(index.get("Archive/New Name.md")?.linked).toEqual([
++    { source: "A.md", line: 1, context: "[x](<New%20Name.md>)" },
++    { source: "A.md", line: 2, context: "[y](<New%20Name.md>)" },
++  ]);
++});
++
++test("leading whitespace after '(' is left in place and the destination is re-pointed", async () => {
++  const store = await seedVault(
++    {
++      "A.md": "[x]( B.md)\n",
++      "B.md": "b\n",
++    },
++    { ...SHORT, useMarkdownLinks: true },
++  );
++  const beforeB = await store.read("B.md");
++  const result = await store.rename("B.md", "Archive/New Name.md", beforeB.revision);
++  expect(result.rewritten).toEqual(["A.md"]);
++  const after = await store.read("A.md");
++  // CommonMark allows whitespace before the destination; the rewrite splices
++  // over the destination itself, not before it (`<…> B.md` is a title-less
++  // non-link).
++  expect(after.content).toBe("[x]( <New%20Name.md>)\n");
++  const index = buildBacklinkIndex(
++    [
++      { path: "A.md", content: after.content },
++      { path: "Archive/New Name.md", content: result.note.content },
++    ],
++    { ...SHORT, useMarkdownLinks: true },
++  );
++  expect(index.get("Archive/New Name.md")?.linked.map((hit) => hit.source)).toEqual([
++    "A.md",
++  ]);
++});
