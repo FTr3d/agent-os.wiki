@@ -42,3 +42,14 @@ Chat-with-agents v1 per spec `starter/docs/superpowers/specs/2026-12-08-agents-c
 ## Non-goals honored
 
 Streaming, Stop/steer/approvals, fork, extra drivers, real key storage, in-place model-switch UI, MCP import — all deferred in `2026-12-08-agents-chat-deferrals.md` with revisit points.
+
+## Shell design pass (2026-12-09)
+
+Branch `chat-shell` off `Agents`, PR #4 (base `Agents`), commit `9f4a677`, CI green on that SHA. Layout only; no behavior, contract or store change, so no deferral rows moved.
+
+- The chat owns the viewport instead of sitting in a bordered card under the Chat page heading: `.content:has(.chat-surface)` drops the heading and the footer, `main` becomes a column, and the thread shrinks so the composer stays docked at every height (verified 1440, 1100, 390, both themes).
+- Rail: 260px, plus-icon New chat, borderless search, sentence-case day groups; the ✕ close only appears when the rail is a sheet (≤1279px).
+- Empty thread: time-of-day greeting, one-line subtitle, three starter pills that seed the composer without sending.
+- Composer: floating rounded card (input above; agent picker, model label, circular arrow send below). Assistant answers are full-width prose again — the framed Perplexity-style card and uppercase model header are gone; sources chips stay.
+- Rail toggle is icon-only; `aria-label` keeps the "Show sessions" / "Hide sessions" names the tests assert.
+- Verified: `tsc` clean, 669/669 tests, CI `48324526700` green, rendered pass in a real browser at the sizes above.
