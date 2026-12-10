@@ -1,6 +1,6 @@
 # Notes: Notion feel on an Obsidian-compatible substrate (2026-12-09)
 
-Status: implemented, task-reviewed, fix-waved, re-reviewed clean. Branch `Notes` (56 commits, `5a1073d..b483164`), PR #3, 874/874 tests across 56 files, both `tsc` configs clean, build clean. Merge decision pending with the human.
+Status: implemented, task-reviewed, fix-waved, re-reviewed clean. Branch `Notes` (56 commits, `5a1073d..b483164`), PR #3, 874/874 tests across 56 files, both `tsc` configs clean, build clean. **Merged to `main` on 2026-12-09** and consumed by the minimal-shell branch, which replaced its sidebar with a strip + panel ([18](18-app-shell-minimal-rebuild.md)).
 
 ## What was built
 

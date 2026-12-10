@@ -12,4 +12,6 @@ Verification: Chromium automated interactions passed for task flow, output creat
 
 Visual audit: no full-surface gradients, accent rails, stat monuments, icon grids or centered marketing composition. User-specified blue/purple used deliberately; small flower-inspired brand mark. Platform sans selected for offline portability. No claim of finished comparative research.
 
+**Retired as a shipped path (2026-12-10, ruling R20).** The app's `VITE_DATA_MODE=demo` selection is gone: `isDemo` is constant `false`, `vercel.json` no longer builds sample data, and the DEMO badge is removed. The HTML artifact above and `starter/src/demo.ts` survive as a design artifact and as the in-memory API double the tests import directly — neither is reachable from a build. See [18](18-app-shell-minimal-rebuild.md).
+
 Use as a design conversation artifact. Never put private vault data or credentials into this demo. localStorage is not backup or durable hosted X.

@@ -1,5 +1,7 @@
 # Vercel preview deployment
 
+**Superseded 2026-12-10 (R20):** `vercel.json` no longer sets `VITE_DATA_MODE=demo`, so a preview now builds the real client against no API and shows the API-unavailable state. The demo-mode deployment described below is historical. Restoring a usable preview needs a staging backend, not a sample-data flag. See [18](18-app-shell-minimal-rebuild.md).
+
 User-supplied review URL: https://agent-os-three-lake.vercel.app/
 Repository: private https://github.com/FTr3d/agent-os ; working source /opt/data/agent-os/starter.
 

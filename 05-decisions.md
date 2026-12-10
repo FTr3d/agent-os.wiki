@@ -73,3 +73,12 @@
 - runtime.describe as discovery method: unsupported on observed backend.
 - Every Markdown file is a knowledge note, or every regex-unmatched link is broken.
 - Creating AGENTS.md in an arbitrary folder automatically loads it in every future session.
+
+## 2026-12-10 — minimal shell (branch `app-shell`, PR #5)
+- Shell is a 58px icon strip plus a 260px panel; no top bar, no footer, no breadcrumb, no demo banner. Utilities sit behind one strip icon as a compact menu.
+- On phone the strip is a fixed bottom bar with a safe-area inset and the panel is a bottom sheet; measured no horizontal scroll at 390px.
+- Destructive palette commands call the same surface handlers and dialogs — one approval path, no second gate.
+- `⌘1–6` surface shortcuts abandoned for `g`-`1..6`: browsers own `⌘1–9`.
+- Notes Save UI, dirty plumbing and unsaved-change guards removed on this branch (`BREAKING (temporary)`); autosave is the `notes` branch's work. `DraftStore` stays for TaskBoard/Work/Projects.
+- Demo mode retired as a shipped path: no build selects sample data; `src/demo.ts` remains only as the test API double. Its full deletion is deliberately deferred.
+- The parked panel file-tree task is superseded: the Notes surface portals its own rail into the panel host.

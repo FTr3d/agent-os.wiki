@@ -10,6 +10,8 @@ AGENTS.md creation was blocked by environment policy during child work; no bypas
 
 ## Browser-only hosting adapter
 
+**Superseded 2026-12-10 (R20):** this demo adapter is retired as a shipped path — no build selects `VITE_DATA_MODE`, and `src/demo.ts` remains only as the test double. See [18](18-app-shell-minimal-rebuild.md). The historical description follows.
+
 Source implementation now includes an explicit `VITE_DATA_MODE=demo` adapter using versioned, validated localStorage samples. Normal local mode still uses the Express/filesystem API; no automatic fallback. `vercel.json` builds only Vite with this flag into `dist`; no backend, credentials or private X are deployed. All four current surfaces work with samples and are prominently labeled DEMO/browser-only/disconnected. Storage errors preserve data rather than silently reset it. Details and exact Vercel settings: `starter/docs/vercel-preview.md`.
 
 Implementation verification: 23 tests passed (existing filesystem integration plus browser storage, HTTP error handling and demo UI); normal `npm run build` and explicit demo Vite build passed; npm audit reported zero vulnerabilities. Parent browser review and reviewed GitHub push/deployment verification remain pending. The user-supplied Vercel hostname may be a production alias rather than a branch Preview URL; this is not evidence that the unauthenticated real backend is hosted.

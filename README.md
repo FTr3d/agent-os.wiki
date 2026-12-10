@@ -1,6 +1,6 @@
 # Agent OS — shared project wiki
 
-Status: living project record covering planning and implementation; the workspace-UX build is consolidated on `Base/V0.0.1` and merged to `main` — current build records: [Resumption 2026-12-08](13-resumption-2026-12-08.md), [Notes: Notion feel on an Obsidian substrate](17-notes-notion-ux.md) (PR #3, merge pending).
+Status: living project record covering planning and implementation; the workspace-UX build is consolidated on `Base/V0.0.1` and merged to `main` — current build records: [Resumption 2026-12-08](13-resumption-2026-12-08.md), [Notes: Notion feel on an Obsidian substrate](17-notes-notion-ux.md) (PR #3, merged), [Minimal shell rebuild](18-app-shell-minimal-rebuild.md) (PR #5, open and mergeable).
 
 This is a plain-Markdown, Obsidian-compatible wiki for the user and implementation agents. It is distinct from X and contains no private notes or credentials. Its authoritative hosted copy is `/opt/data/agent-os/wiki`. Downloaded copies are snapshots, not synchronized replicas.
 
@@ -22,6 +22,7 @@ This is a plain-Markdown, Obsidian-compatible wiki for the user and implementati
 - [Chat UI/UX patterns — measured AI-chat interfaces (2026-12-08)](15-chat-ui-ux-patterns.md)
 - [Chat-with-agents build record — branch Agents, PR #2 (2026-12-09)](16-chat-agents-build.md)
 - [Notes: Notion feel on an Obsidian substrate — branch Notes, PR #3 (2026-12-09)](17-notes-notion-ux.md)
+- [Minimal shell rebuild — branch app-shell, PR #5 (2026-12-10)](18-app-shell-minimal-rebuild.md)
 - [Maintenance contract](AGENTS.md)
 
 ## Evidence vocabulary
