@@ -46,3 +46,28 @@ Verbatim, first round: "i want a minimalism approach to everything thats on disp
 GitHub Actions `verify` green on `14e0992` (68 test files, production build); Vercel preview status green. One `review-ui` flake needed a single rerun of the same SHA, no repeat failure. Local runs were used only for focused probes (single files, screenshot measurement), never as the acceptance gate.
 
 Next: merge PR #5, then take the `isDemo` sweep and the notes autosave on their own branches.
+
+## Notes on phone (2026-12-10)
+
+Spec `docs/superpowers/specs/2026-12-10-notes-mobile-design.md`, plan
+`docs/superpowers/plans/2026-12-10-notes-mobile.md`. Eight decisions were taken
+against a rendered six-frame mock (A–C list styles, D–F note screens) plus four
+prose questions; the user chose Obsidian rows and a full-screen note with one
+floating pill, then extended the tab set.
+
+- **Rail tabs**: `Files | Archive (n) | Sessions`; Sessions moved out of the
+  panel header into `SessionsList` (mount is the switch: one request, empty
+  state, error + Retry), so the panel is only a host and a collapse control.
+- **Full-screen note (≤760px)**: strip hidden via `:has` on the pane state; a
+  dock carries back, search, quick new note, live word count and the panel
+  toggle. Typography 28px title / 16px body at 1.7. The six-tool grid became a
+  bottom sheet behind `⋯`.
+- **Archive** is the removed-notes bucket renamed, with `Delete permanently`
+  inside it; `Move to trash` remains the destructive verb.
+- **Today is deleted** (BREAKING): surface, page, stylesheet, palette entry and
+  tests are gone; the default surface is Notes and `g 1..7` renumber by
+  construction. `loadDaily()` and `Daily/YYYY-MM-DD.md` stay as the building
+  block, reachable as `Today's note` in Notes.
+- **Owed**: a per-row `⋯` action — rows are `<button>`s today, so it needs a row
+  restructure before a nested control is valid.
+
