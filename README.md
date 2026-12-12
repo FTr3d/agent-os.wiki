@@ -23,6 +23,13 @@ This is a plain-Markdown, Obsidian-compatible wiki for the user and implementati
 - [Chat-with-agents build record — branch Agents, PR #2 (2026-12-09)](16-chat-agents-build.md)
 - [Notes: Notion feel on an Obsidian substrate — branch Notes, PR #3 (2026-12-09)](17-notes-notion-ux.md)
 - [Minimal shell rebuild — branch app-shell, PR #5 (2026-12-10)](18-app-shell-minimal-rebuild.md)
+- [VPS production backend — architecture spec and rung plan (2026-12-10)](19-vps-production-backend.md)
+- [VPS root bootstrap — paste-once runbook](20-vps-root-bootstrap.md)
+- [Agent rules and permissions — design (2026-12-11)](21-agent-rules-permissions.md)
+- [Agent connections vs inference wiring — design (2026-12-11)](22-agent-connections-vs-inference.md)
+- [Build plan — agent connections and inference wiring](23-build-plan-agent-wiring.md)
+- [Session record — the wiring landed, and what it exposed (2026-12-12)](24-session-record-wiring-landed.md)
+- [Calendar integration landscape — every provider Agent OS could sync (2026-12-12)](25-calendar-integration-landscape.md)
 - [Maintenance contract](AGENTS.md)
 
 ## Evidence vocabulary
