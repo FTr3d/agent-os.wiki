@@ -23,7 +23,7 @@ Evidence labels follow the wiki vocabulary. Facts marked [V] were extracted from
 
 | Provider | Endpoint | Auth | Notes |
 |---|---|---|---|
-| iCloud Calendar | `caldav.icloud.com`, principal discovery | Apple Account + **app-specific password** [12][14] | Read/write; no OAuth; no push — poll; public share links are ICS [13] |
+| iCloud Calendar | `caldav.icloud.com`, principal discovery | Apple Account + **app-specific password** [12][14] | Read/write; no OAuth; no push — poll; public share links are ICS [13]; the password is account-wide [48] |
 | Fastmail | CalDAV | App password / API token [15] | Read/write; JMAP calendar access is explicitly "as soon as the specification is finalized" — CalDAV is the path today [15] |
 | Nextcloud | CalDAV plus server-side calendar API [16] | App password | Self-hosted; read/write |
 | Zoho | CalDAV endpoint [20] | Account password / app password | Read/write |
@@ -65,11 +65,26 @@ These create or manage events; they are not a calendar store. Integrate one-way 
 | Fantastical | No public API found; URL scheme and calendar subscriptions only [unverified] |
 | HEY Calendar | No public API found [unverified] |
 | Amie, Vimcal, Rise, Akiflow, Sunsama | Closed clients; no public calendar-data API found [unverified] |
-| Apple Calendar (macOS/iOS) | EventKit is on-device only [39]; the server-side path is CalDAV |
+| Apple Calendar (macOS/iOS) | EventKit is on-device only [39]; the server-side path is CalDAV. Four seams compared in the iOS section below |
 | Samsung Calendar (Galaxy S25) | Reads Android's Calendar Provider; CalDAV reaches it through DAVx⁵ [37][38] |
 | Obsidian Full Calendar Remastered | Calendar inside the vault; Google OAuth two-way plus CalDAV [40] — relevant because X is Obsidian |
 
 The practical rule: be their **source** (CalDAV or Google/Graph), not their client.
+
+## iOS / Apple Calendar — a client, not a provider
+
+The iPhone Calendar app is a client that displays whatever accounts the device has: iCloud, Google, Microsoft Exchange, Yahoo, or a CalDAV server added by hand [47]. So "iOS users" are not one provider. An iPhone user may really be a Google or Exchange user, and those are already covered by Matrix A. Only the iCloud account and on-device calendars need iOS-specific seams.
+
+Since iOS 17, EventKit splits calendar access into full access and write-only access, each with its own purpose string [45].
+
+| Seam | What it covers | Credential | Write | Freshness | Cost / limit |
+|---|---|---|---|---|---|
+| iCloud CalDAV, server-side | iCloud calendars only | Apple ID + **app-specific password** [12][14] | Read/write | No push; poll every 5-15 min | Works while the phone is off and from web; the app-specific password unlocks the **whole Apple account**, not just calendars [48] |
+| EventKit in a native iOS app | Every calendar account on the device, including local "On My iPhone" calendars [44] | OS permission prompt; no credential leaves the phone | Read/write | Only while the app runs; background refresh is unreliable [46][48] | Needs a native build and App Store review, clear purpose strings [49], and two devices mean two writers [48] |
+| Agent OS as a CalDAV account on iOS | Agent OS's own calendars | Agent OS username/password | Read/write | iOS Fetch schedule when the server has no Push [47] | No app, works on every iOS device, but iOS controls refresh timing |
+| ICS subscription | Whatever feed you publish | None | Read-only | Fetch schedule | Simplest; cannot write or report deletions |
+
+**Recommendation.** For "my Agent OS calendar shows up in Apple Calendar", expose Agent OS as a CalDAV server (the Radicale sidecar in the build order) and have the user add it under Settings → Apps → Calendar → Accounts → Add CalDAV Account [47]. For pulling iCloud events into Agent OS views, use iCloud CalDAV with an app-specific password, create a dedicated Agent OS calendar rather than mirroring every calendar, and tell the user the password is account-wide and revocable [48]. Defer the native EventKit app, with the seam kept: it is the only path to on-device local calendars and offline mobile UX, but it is a second client, not a sync engine.
 
 ## Matrix F — unified calendar APIs (buy the adapters)
 
@@ -127,7 +142,7 @@ Do not quietly rewrite the existing decision; pick one and record it in [Decisio
 3. **CalDAV adapter, read/write** — 4-6 days. Unlocks iCloud, Fastmail, Nextcloud, Zoho, Radicale.
 4. **Microsoft Graph adapter** — 3-5 days. Delta plus subscription renewal.
 5. **Write-back, approval and conflicts** — 5-7 days. `If-Match`/ETag, idempotent UID, per-source write policy, audit.
-6. **Radicale sidecar as Agent OS's CalDAV endpoint** — 2-3 days. Phones and desktop clients sync to it; Agent OS talks to it through the same CalDAV adapter.
+6. **Radicale sidecar as Agent OS's CalDAV endpoint** — 2-3 days. iOS adds it under Settings → CalDAV, Android through DAVx⁵, desktop through Apple Calendar or Thunderbird; Agent OS talks to it through the same CalDAV adapter.
 
 Read-only MVP: about a week. Full read/write across the three families: 4-6 weeks part-time.
 
@@ -146,7 +161,7 @@ Read-only MVP: about a week. Full read/write across the three families: 4-6 week
 
 ## Not checked in this pass
 
-- iOS native calendar sync (EventKit is on-device; no server-side iOS API), Exchange on-premises beyond EWS retirement, Chinese providers other than Feishu, E2EE bridges (EteSync, SilentSuite), and current Cronofy list pricing.
+- Exchange on-premises beyond EWS retirement, Chinese providers other than Feishu, E2EE bridges (EteSync, SilentSuite), and current Cronofy list pricing.
 
 ## Sources
 
@@ -193,3 +208,9 @@ Read-only MVP: about a week. Full read/write across the three families: 4-6 week
 [41] https://www.nylas.com/pricing — Nylas pricing
 [42] https://www.cronofy.com/pricing — Cronofy pricing
 [43] https://www.merge.dev/pricing/unified — Merge pricing
+[44] https://developer.apple.com/documentation/eventkit/accessing-calendar-using-eventkit-and-eventkitui — Apple — accessing Calendar using EventKit (access levels)
+[45] https://developer.apple.com/documentation/technotes/tn3152-migrating-to-the-latest-calendar-access-levels — Apple TN3152 — migrating to the latest Calendar access levels
+[46] https://developer.apple.com/documentation/eventkit/updating-with-notifications — Apple — EventKit change notifications while the app runs
+[47] https://support.apple.com/en-gb/guide/iphone/iphc37be2016/ios — Apple — add a CalDAV account on iPhone; Fetch schedule
+[48] https://developer.apple.com/forums/thread/859101 — Apple Developer Forums — iCloud CalDAV vs EventKit for two-way sync
+[49] https://developer.apple.com/help/app-review/guideline-reference/5-1-1-purpose-strings — Apple — App Review 5.1.1 purpose strings
