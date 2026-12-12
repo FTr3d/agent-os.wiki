@@ -71,3 +71,34 @@ floating pill, then extended the tab set.
 - **Owed**: a per-row `⋯` action — rows are `<button>`s today, so it needs a row
   restructure before a nested control is valid.
 
+## Universal tab bar (2026-12-12)
+
+Spec `docs/superpowers/specs/2026-12-11-tab-navigation-design.md`, plan
+`docs/superpowers/plans/2026-12-11-tab-navigation.md`. Decisions taken with the user
+across a grilling round; no mock was needed because each answer was a rule, not a look.
+
+- **A tab is a page** — `PageRef` = `note` | `surface` | `session`. One strip per
+  surface, always present; the rail's lists (`Notes · Archive · Sessions`) only
+  change what the panel shows.
+- **Open-or-focus**: a page already open is focused, never duplicated; strip icons
+  launch a surface's default page; the URL follows the active tab, so deep links,
+  reload and Back/Forward all land on the same page.
+- **Pure model** in `src/components/tabs/tabState.ts` (`openOrFocus`, `closeTab`,
+  `activate`, `reorder`, `retitle`, `dropUnresolvable`, `followRename`) with unit
+  tests; `PageTabs` renders it; the per-pane `TabBar` is deleted.
+- **Empty state** is a chooser — `New page`, `Open page`, `Terminal` (disabled with
+  a reason, deferred).
+- **Persistence** per workspace: `agent-os-tabs:v1:<workspaceId>`,
+  `{version, tabs, activeId}`, `activeId` a page key because tab ids are regenerated
+  each boot. Unreadable payload → boot empty; a missing note is retried once, then
+  dropped with a warning.
+- **Split panes deferred again**: `paneState.ts` keeps its reducer and tests, nothing
+  renders the split tree.
+- **Notes chrome, fixed with the same pass**: folder `+` inside its 40px row (22×22,
+  centre delta 0.0), `⋯` pinned to the heading's right edge on the title baseline,
+  tabs as text with an accent underline, `Add icon`/`Add cover` revealed only while
+  the pointer is in the identity row. Verified by measurement at 1440 and 390, not by
+  eye.
+- **Known, left standing**: the phone sticky heading loses to a more specific
+  `.note-chrome > .editor-heading` rule, and the title takes a focus ring on deep-link
+  load because it is focused programmatically. Both predate this pass.
