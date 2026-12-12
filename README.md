@@ -30,6 +30,7 @@ This is a plain-Markdown, Obsidian-compatible wiki for the user and implementati
 - [Build plan — agent connections and inference wiring](23-build-plan-agent-wiring.md)
 - [Session record — the wiring landed, and what it exposed (2026-12-12)](24-session-record-wiring-landed.md)
 - [Calendar integration landscape — every provider Agent OS could sync (2026-12-12)](25-calendar-integration-landscape.md)
+- [Calendar customisation and the Agent OS object graph (2026-12-12)](26-calendar-customisation.md)
 - [Maintenance contract](AGENTS.md)
 
 ## Evidence vocabulary

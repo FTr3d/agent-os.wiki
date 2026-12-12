@@ -148,7 +148,7 @@ Read-only MVP: about a week. Full read/write across the three families: 4-6 week
 
 ## Prototype built in this session (2026-12-12)
 
-A working single-file prototype lives at `../prototypes/calendar.html` (outside the app; not wired to the server): month/week/day/agenda, real `.ics` file and link import, read-only imported feeds, calendar creation from five templates, calendar rename/recolour/delete, saved views over calendars/search/working hours/linked-only, event CRUD, and task → plan creation. Data is browser-local. It deliberately stops before live OAuth/CalDAV sync, server persistence and invitations — those are the build-order slices above.
+A working single-file prototype lives at `../prototypes/calendar.html` (outside the app; not wired to the server): month/week/day/agenda, real `.ics` file and link import, read-only imported feeds, calendar creation from five templates, calendar rename/recolour/delete, saved views over calendars/search/working hours/linked-only, event CRUD, and task → plan creation. Data is browser-local. It deliberately stops before live OAuth/CalDAV sync, server persistence and invitations — those are the build-order slices above. The customisation menu and the integration contract with tasks, projects, notes and people are in [Calendar customisation](26-calendar-customisation.md).
 
 ## Risks and unknowns
 
