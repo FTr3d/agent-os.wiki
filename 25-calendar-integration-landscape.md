@@ -146,6 +146,10 @@ Do not quietly rewrite the existing decision; pick one and record it in [Decisio
 
 Read-only MVP: about a week. Full read/write across the three families: 4-6 weeks part-time.
 
+## Prototype built in this session (2026-12-12)
+
+A working single-file prototype lives at `../prototypes/calendar.html` (outside the app; not wired to the server): month/week/day/agenda, real `.ics` file and link import, read-only imported feeds, calendar creation from five templates, calendar rename/recolour/delete, saved views over calendars/search/working hours/linked-only, event CRUD, and task → plan creation. Data is browser-local. It deliberately stops before live OAuth/CalDAV sync, server persistence and invitations — those are the build-order slices above.
+
 ## Risks and unknowns
 
 - **Google's February 1, 2027 Workspace AI Tools Addendum** says external AI agents accessing Workspace data must use Google Workspace MCP servers or the Workspace CLI [5]. Whether a personal, single-user Agent OS counts as an "external AI agent" is unclear. This is the biggest strategic unknown; do not design the agent's calendar access around direct Calendar API calls without checking it.
