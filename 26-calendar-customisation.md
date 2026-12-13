@@ -68,7 +68,10 @@ Not in the prototype: live sync, server persistence, custom fields, plan scenari
 - Events live in the server calendar store; notes stay files; links use stable IDs.
 - `Task` gains `dueAt` only. Planned blocks remain linked events, not a second schedule.
 - This build stops at ICS file/link import. Google, Microsoft Graph and CalDAV are deferred to their own adapter slice.
+- Data shape is two records: `Task` and `Event`, composed by the view. No single `items` table.
+- Calendar is a Board / Calendar / List view inside the existing **Kanban** surface; the label stays Kanban and no fifth tab is added. The view primitive is built for that surface only, with a registry seam for later.
 - No `Project` object: the newest branch deleted Projects, so events link tasks and notes only; the prototype's project colour and project filter are dropped.
+- Port spec: `docs/superpowers/specs/2026-12-13-calendar-surface.md` on branch `calendar`.
 - Recurrence is in scope at full strength: RRULE with `EXDATE`/`RDATE`, `RECURRENCE-ID` exceptions and `THISANDFUTURE`.
 - Meeting notes are created from an event, not merely linked.
 - Agent access is read-only this build; propose/approve writes are deferred to the rules slice.
