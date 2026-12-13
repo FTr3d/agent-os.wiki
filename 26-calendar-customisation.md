@@ -1,6 +1,6 @@
 # Calendar customisation and the Agent OS object graph (2026-12-12)
 
-Status: design record and prototype record. The user's directive on 2026-12-12: note every customisation layer; the calendar must integrate with every Agent OS system and read as one cohesive product even while it displays data from many sources; build **2 (advanced views + versions)** and **1 (event types + templates)** first.
+Status: design record and prototype record. Accepted by the user on 2026-12-12 as the starting point for the build. The user's directive on 2026-12-12: note every customisation layer; the calendar must integrate with every Agent OS system and read as one cohesive product even while it displays data from many sources; build **2 (advanced views + versions)** and **1 (event types + templates)** first.
 
 The provider landscape is in [Calendar integration landscape](25-calendar-integration-landscape.md). This page is the product and integration contract.
 
