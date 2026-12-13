@@ -63,6 +63,14 @@ Conflating these three is the usual mistake; keep the names distinct in the UI.
 
 Not in the prototype: live sync, server persistence, custom fields, plan scenarios, sharing, agent rules, invitations. Those are build-order slices below.
 
+## Build decisions (settled 2026-12-12)
+
+- Events live in the server calendar store; notes stay files; links use stable IDs.
+- `Task` gains `dueAt` only. Planned blocks remain linked events, not a second schedule.
+- This build stops at ICS file/link import. Google, Microsoft Graph and CalDAV are deferred to their own adapter slice.
+- The calendar ships on its own branch; inactive-branch cleanup is being confirmed separately.
+- First run is empty with an import CTA; no demo seed — the public demo is retired.
+
 ## Build order
 
 1. **Views + versions** (done in prototype) — 3-4 days to port into the app with tests.
